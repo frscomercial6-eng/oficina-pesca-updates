@@ -1,0 +1,529 @@
+# -*- coding: utf-8 -*-
+"""Gerenciador OAuth multi-oficina para Melhor Envio e SuperFrete.
+
+Armazena access_token e refresh_token criptografados por oficina no Supabase,
+suportando renovacao automática de tokens expirados (Melhor Envio).
+SuperFrete nao utiliza refresh_token e seus tokens nao expiram.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import secrets
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from urllib.parse import urlencode
+
+from cryptography.fernet import Fernet, InvalidToken
+
+from infra.supabase_client import get_supabase_admin_client_cached
+
+PROVIDERS_VALIDOS = ("melhor_envio", "superfrete")
+
+_MELHOR_ENVIO_SCOPES = (
+    "shipping-calculate",
+    "shipping-checkout",
+    "shipping-generate",
+    "shipping-print",
+    "shipping-tracking",
+)
+
+_DEFAULT_AMBIENTES_OAUTH = {
+    "melhor_envio": {
+        "sandbox": {
+            "authorize": "https://sandbox.melhorenvio.com.br/oauth/authorize",
+            "token": "https://sandbox.melhorenvio.com.br/oauth/token",
+        },
+        "producao": {
+            "authorize": "https://melhorenvio.com.br/oauth/authorize",
+            "token": "https://melhorenvio.com.br/oauth/token",
+        },
+    },
+    "superfrete": {
+        "sandbox": {
+            "authorize": "https://sandbox.superfrete.com/#/auth/authorize",
+            "token": "https://sandbox.superfrete.com/api/v0/oauth/token",
+        },
+        "producao": {
+            "authorize": "https://web.superfrete.com/#/auth/authorize",
+            "token": "https://api.superfrete.com/api/v0/oauth/token",
+        },
+    },
+}
+
+
+class OAuthError(RuntimeError):
+    """Erro na gerenciacao de conexoes OAuth."""
+
+
+class OAuthConfigurationError(OAuthError):
+    """Configuracao OAuth ausente ou incompativel."""
+
+
+class OAuthProviderError(OAuthError):
+    """Provedor OAuth indisponivel ou resposta externa invalida."""
+
+
+def _obter_chave_criptografia() -> bytes:
+    """Retorna a chave Fernet configurada.
+
+    Falha explicitamente se OFP_CENTRAL_OAUTH_ENCRYPTION_KEY estiver ausente
+    ou invalida. Nao gera chave temporaria em memoria.
+    """
+    chave_env = os.getenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", "").strip()
+    if not chave_env:
+        raise OAuthConfigurationError(
+            "OFP_CENTRAL_OAUTH_ENCRYPTION_KEY nao configurada. "
+            "Defina a variavel antes de usar o gerenciador OAuth."
+        )
+    try:
+        return base64.urlsafe_b64decode(chave_env)
+    except Exception as exc:
+        raise OAuthConfigurationError(
+            "OFP_CENTRAL_OAUTH_ENCRYPTION_KEY invalida (deve ser base64 de 32 bytes)."
+        ) from exc
+
+
+def _fernet() -> Fernet:
+    return Fernet(_obter_chave_criptografia())
+
+
+def _criptografar(texto: str) -> str:
+    return _fernet().encrypt(texto.encode("utf-8")).decode("utf-8")
+
+
+def _descriptografar(token_encrypted: str) -> str:
+    try:
+        return _fernet().decrypt(token_encrypted.encode("utf-8")).decode("utf-8")
+    except InvalidToken as exc:
+        raise OAuthError("Token criptografado invalido ou chave alterada.") from exc
+
+
+def _ambiente_provider(provider: str) -> str:
+    env_key = {
+        "melhor_envio": "OFP_MELHOR_ENVIO_AMBIENTE",
+        "superfrete": "OFP_SUPERFRETE_AMBIENTE",
+    }.get(provider, "")
+    if not env_key:
+        return "sandbox"
+    ambiente = str(os.getenv(env_key, "sandbox")).strip().lower()
+    if ambiente in {"prod", "production", "producao", "produção"}:
+        return "producao"
+    if ambiente in {"sandbox", "homolog", "homologacao", "homologação"}:
+        return "sandbox"
+    raise OAuthConfigurationError(
+        f"Ambiente do provedor {provider} inválido: {ambiente!r}. "
+        "Use sandbox, homolog, homologacao, prod, production ou producao."
+    )
+
+
+def _urls_oauth(provider: str, ambiente: str | None = None) -> dict[str, str]:
+    ambiente = ambiente or _ambiente_provider(provider)
+    return _DEFAULT_AMBIENTES_OAUTH.get(provider, {}).get(ambiente, {})
+
+
+def _client_credentials(
+    provider: str, ambiente: str | None = None
+) -> tuple[str, str]:
+    if provider == "superfrete":
+        ambiente = ambiente or _ambiente_provider(provider)
+        prefixo = "OFP_SUPERFRETE_SANDBOX" if ambiente == "sandbox" else "OFP_SUPERFRETE_PRODUCAO"
+        client_id = os.getenv(f"{prefixo}_CLIENT_ID", "").strip()
+        client_secret = os.getenv(f"{prefixo}_CLIENT_SECRET", "").strip()
+        return client_id, client_secret
+    client_id = os.getenv("OFP_MELHOR_ENVIO_CLIENT_ID", "").strip()
+    client_secret = os.getenv("OFP_MELHOR_ENVIO_CLIENT_SECRET", "").strip()
+    return client_id, client_secret
+
+
+def _provedor_sem_refresh_token(provider: str) -> bool:
+    """SuperFrete nao emite refresh_token nem expira access_token."""
+    return provider == "superfrete"
+
+
+@dataclass(frozen=True)
+class TokenOAuth:
+    access_token: str
+    refresh_token: str | None
+    expires_at: datetime | None
+    scope: str | None
+    sem_expiracao: bool = False
+
+
+class GerenciadorOAuth:
+    """Gerencia o ciclo de vida OAuth por oficina e provedor."""
+
+    def __init__(self) -> None:
+        self._redirect_base = os.getenv("OFP_CENTRAL_OAUTH_REDIRECT_BASE", "").strip().rstrip("/")
+
+    def _client(self) -> Any:
+        return get_supabase_admin_client_cached()
+
+    def _url_redirect(self, provider: str) -> str:
+        if not self._redirect_base:
+            raise OAuthConfigurationError(
+                "OFP_CENTRAL_OAUTH_REDIRECT_BASE nao configurado."
+            )
+        return f"{self._redirect_base}/v1/central/oauth/{provider}/callback"
+
+    def _gerar_state(self, oficina_id: str, provider: str) -> str:
+        """Gera nonce criptograficamente aleatorio (256 bits de entropia)."""
+        return secrets.token_urlsafe(32)
+
+    def _salvar_state(
+        self, state: str, oficina_id: str, provider: str, ambiente: str
+    ) -> None:
+        client = self._client()
+        agora = datetime.now(timezone.utc).isoformat()
+        expiracao = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+        (
+            client.table("central_oauth_states")
+            .upsert(
+                {
+                    "state": state,
+                    "oficina_id": oficina_id,
+                    "provider": provider,
+                    "ambiente": ambiente,
+                    "created_at": agora,
+                    "expires_at": expiracao,
+                    "usado": False,
+                },
+                on_conflict="state",
+            )
+            .execute()
+        )
+
+    def _validar_e_consumir_state(
+        self, state: str, provider: str, ambiente: str
+    ) -> tuple[str, str, str]:
+        """Reclama atomicamente um state valido e impede repeticao."""
+        client = self._client()
+        agora = datetime.now(timezone.utc).isoformat()
+        resposta = (
+            client.table("central_oauth_states")
+            .update({"usado": True})
+            .eq("state", state)
+            .eq("provider", provider)
+            .eq("ambiente", ambiente)
+            .eq("usado", False)
+            .gt("expires_at", agora)
+            .select("oficina_id, provider, ambiente, usado, expires_at")
+            .execute()
+        )
+        rows = list(getattr(resposta, "data", None) or [])
+        if not rows:
+            raise OAuthError("State invalido, expirado ou ja utilizado.")
+        row = rows[0]
+        if row.get("usado") is not True:
+            raise OAuthError("State nao foi consumido.")
+        return (
+            str(row["oficina_id"]),
+            str(row["provider"]),
+            str(row["ambiente"]),
+        )
+
+    def _escopos_provedor(self, provider: str) -> str:
+        if provider == "melhor_envio":
+            return " ".join(_MELHOR_ENVIO_SCOPES)
+        return ""
+
+    def gerar_url_autorizacao(self, oficina_id: str, provider: str) -> str:
+        """Gera a URL de autorizacao do provedor para uma oficina."""
+        if provider not in PROVIDERS_VALIDOS:
+            raise OAuthError(f"Provedor nao suportado: {provider!r}.")
+        ambiente = _ambiente_provider(provider)
+        client_id, _ = _client_credentials(provider, ambiente)
+        if not client_id:
+            raise OAuthConfigurationError(
+                f"Client ID do {provider} nao configurado para {ambiente}."
+            )
+        urls = _urls_oauth(provider, ambiente)
+        authorize_url = urls.get("authorize")
+        if not authorize_url:
+            raise OAuthConfigurationError(
+                f"URL de autorizacao do {provider} nao configurada para {ambiente}."
+            )
+        state = self._gerar_state(oficina_id, provider)
+        self._salvar_state(state, oficina_id, provider, ambiente)
+        params = {
+            "client_id": client_id,
+            "redirect_uri": self._url_redirect(provider),
+            "state": state,
+            "response_type": "code",
+        }
+        escopos = self._escopos_provedor(provider)
+        if escopos:
+            params["scope"] = escopos
+        return f"{authorize_url}?{urlencode(params)}"
+
+    def trocar_codigo_por_token(
+        self, provider: str, codigo: str, state: str
+    ) -> TokenOAuth:
+        """Troca o codigo de autorizacao por access_token e armazena criptografado."""
+        if provider not in PROVIDERS_VALIDOS:
+            raise OAuthError(f"Provedor nao suportado: {provider!r}.")
+        ambiente = _ambiente_provider(provider)
+        oficina_id, provider_state, ambiente_state = self._validar_e_consumir_state(
+            state, provider, ambiente
+        )
+        if provider_state != provider or ambiente_state != ambiente:
+            raise OAuthError("Provedor do estado nao confere.")
+        client_id, client_secret = _client_credentials(provider, ambiente)
+        if not client_secret:
+            raise OAuthError(
+                f"Client Secret do {provider} nao configurado para {ambiente}."
+            )
+        urls = _urls_oauth(provider, ambiente)
+        token_url = urls.get("token")
+        if not token_url:
+            raise OAuthConfigurationError(
+                f"URL de token do {provider} nao configurada para {ambiente}."
+            )
+
+        import httpx
+
+        dados = {
+            "grant_type": "authorization_code",
+            "code": codigo,
+            "redirect_uri": self._url_redirect(provider),
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "state": state,
+        }
+        try:
+            resposta = httpx.post(token_url, data=dados, timeout=30.0)
+            resposta.raise_for_status()
+        except Exception as exc:
+            raise OAuthProviderError(
+                f"Falha ao trocar codigo por token no ambiente {ambiente}."
+            ) from exc
+
+        payload = resposta.json()
+        access_token = str(payload.get("access_token") or "")
+        refresh_token = str(payload.get("refresh_token") or "") or None
+        expires_in = payload.get("expires_in")
+        scope = str(payload.get("scope") or "") or None
+
+        if not access_token:
+            raise OAuthError("Provedor nao retornou access_token.")
+
+        sem_expiracao = False
+        expires_at = None
+        if expires_in is not None:
+            expires_in_str = str(expires_in).strip().lower()
+            if expires_in_str == "never":
+                # SuperFrete: token nao expira.
+                sem_expiracao = True
+            else:
+                try:
+                    expires_at = datetime.now(timezone.utc) + timedelta(
+                        seconds=int(expires_in)
+                    )
+                except (TypeError, ValueError):
+                    expires_at = None
+
+        # SuperFrete nao emite refresh_token; ignora se vier.
+        if _provedor_sem_refresh_token(provider):
+            refresh_token = None
+
+        self._armazenar_tokens(
+            oficina_id,
+            provider,
+            ambiente,
+            access_token,
+            refresh_token,
+            expires_at,
+            scope,
+            sem_expiracao,
+        )
+        return TokenOAuth(
+            access_token=access_token,
+            refresh_token=refresh_token,
+            expires_at=expires_at,
+            scope=scope,
+            sem_expiracao=sem_expiracao,
+        )
+
+    def _armazenar_tokens(
+        self,
+        oficina_id: str,
+        provider: str,
+        ambiente: str,
+        access_token: str,
+        refresh_token: str | None,
+        expires_at: datetime | None,
+        scope: str | None,
+        sem_expiracao: bool = False,
+    ) -> None:
+        client = self._client()
+        agora = datetime.now(timezone.utc).isoformat()
+        linha = {
+            "oficina_id": oficina_id,
+            "provider": provider,
+            "ambiente": ambiente,
+            "access_token_encrypted": _criptografar(access_token),
+            "refresh_token_encrypted": _criptografar(refresh_token) if refresh_token else None,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "scope": scope,
+            "updated_at": agora,
+            "status": "ativo",
+            "sem_expiracao": sem_expiracao,
+        }
+        (
+            client.table("central_oauth_connections")
+            .upsert(linha, on_conflict="oficina_id,provider,ambiente")
+            .execute()
+        )
+
+    def obter_token_acesso(self, oficina_id: str, provider: str) -> str | None:
+        """Retorna o access_token valido, renovando se necessario (apenas Melhor Envio).
+
+        Para SuperFrete, retorna o token armazenado nao ha renovacao.
+        Se o token estiver expirado (apenas Melhor Envio) e nao houver
+        refresh_token, retorna None e a conexao deve ser considerada invalida.
+        """
+        if provider not in PROVIDERS_VALIDOS:
+            raise OAuthError(f"Provedor nao suportado: {provider!r}.")
+        ambiente = _ambiente_provider(provider)
+        client = self._client()
+        resposta = (
+            client.table("central_oauth_connections")
+            .select("*")
+            .eq("oficina_id", oficina_id)
+            .eq("provider", provider)
+            .eq("ambiente", ambiente)
+            .eq("status", "ativo")
+            .limit(1)
+            .execute()
+        )
+        rows = list(getattr(resposta, "data", None) or [])
+        if not rows:
+            return None
+        linha = rows[0]
+        access_token = _descriptografar(str(linha["access_token_encrypted"]))
+        sem_expiracao = linha.get("sem_expiracao") is True
+        if sem_expiracao:
+            # SuperFrete: token nao expira, retorna diretamente.
+            return access_token
+        expires_at_raw = linha.get("expires_at")
+        if expires_at_raw:
+            try:
+                expires_at = datetime.fromisoformat(str(expires_at_raw))
+                if expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+                # Renova com 60 segundos de antecedencia (apenas Melhor Envio).
+                if expires_at <= datetime.now(timezone.utc) + timedelta(seconds=60):
+                    return self._renovar_token_interno(
+                        oficina_id, provider, ambiente, linha
+                    )
+            except (ValueError, TypeError):
+                pass
+        return access_token
+
+    def _renovar_token_interno(
+        self,
+        oficina_id: str,
+        provider: str,
+        ambiente: str,
+        linha: dict[str, Any],
+    ) -> str | None:
+        """Renova access_token via refresh_token (apenas Melhor Envio).
+
+        Para SuperFrete, este metodo nunca e chamado porque sem_expiracao=True.
+        """
+        if _provedor_sem_refresh_token(provider):
+            return None
+        refresh_token_encrypted = linha.get("refresh_token_encrypted")
+        if not refresh_token_encrypted:
+            return None
+        refresh_token = _descriptografar(str(refresh_token_encrypted))
+        _, client_secret = _client_credentials(provider, ambiente)
+        urls = _urls_oauth(provider, ambiente)
+        token_url = urls.get("token")
+        if not token_url or not client_secret:
+            return None
+
+        import httpx
+
+        dados = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": _client_credentials(provider, ambiente)[0],
+            "client_secret": client_secret,
+        }
+        try:
+            resposta = httpx.post(token_url, data=dados, timeout=30.0)
+            if resposta.status_code >= 400:
+                return None
+            payload = resposta.json()
+        except Exception:
+            return None
+
+        access_token = str(payload.get("access_token") or "")
+        novo_refresh = str(payload.get("refresh_token") or "") or linha.get("refresh_token_encrypted")
+        expires_in = payload.get("expires_in")
+        scope = str(payload.get("scope") or "") or linha.get("scope")
+
+        expires_at = None
+        if expires_in is not None:
+            try:
+                expires_at = datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))
+            except (TypeError, ValueError):
+                expires_at = None
+
+        if access_token:
+            self._armazenar_tokens(
+                oficina_id,
+                provider,
+                ambiente,
+                access_token,
+                novo_refresh or None,
+                expires_at,
+                scope,
+            )
+            return access_token
+        return None
+
+    def marcar_invalida(self, oficina_id: str, provider: str) -> bool:
+        """Marca a conexao como invalida (ex: token revogado, 401 na API).
+
+        Nao tenta refresh. A oficina deve realizar nova autorizacao.
+        """
+        ambiente = _ambiente_provider(provider)
+        client = self._client()
+        resposta = (
+            client.table("central_oauth_connections")
+            .update(
+                {
+                    "status": "revogado",
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            .eq("oficina_id", oficina_id)
+            .eq("provider", provider)
+            .eq("ambiente", ambiente)
+            .eq("status", "ativo")
+            .execute()
+        )
+        rows = list(getattr(resposta, "data", None) or [])
+        return len(rows) > 0
+
+    def revogar_tokens(self, oficina_id: str, provider: str) -> bool:
+        """Marca a conexao como revogada."""
+        return self.marcar_invalida(oficina_id, provider)
+
+    def listar_conexoes(self, oficina_id: str) -> list[dict[str, Any]]:
+        """Lista provedores conectados para uma oficina."""
+        client = self._client()
+        resposta = (
+            client.table("central_oauth_connections")
+            .select(
+                "provider, ambiente, status, created_at, updated_at, "
+                "expires_at, scope, sem_expiracao"
+            )
+            .eq("oficina_id", oficina_id)
+            .execute()
+        )
+        return [dict(row) for row in (getattr(resposta, "data", None) or [])]

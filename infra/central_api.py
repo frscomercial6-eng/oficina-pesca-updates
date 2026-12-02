@@ -4,9 +4,9 @@ import base64
 import hmac
 import hashlib
 import json
-import logging
 import os
 import re
+import threading
 import time
 from collections import defaultdict, deque
 from typing import Any
@@ -25,17 +25,110 @@ from infra.identity_provisioning import (
     IdentityProvisioningError,
     get_identity_provisioning_service,
 )
+from infra.central_oauth import (
+    GerenciadorOAuth,
+    OAuthConfigurationError,
+    OAuthError,
+    OAuthProviderError,
+    PROVIDERS_VALIDOS,
+)
 from infra.supabase_client import get_supabase_admin_client_cached
 
 
 router = APIRouter(prefix="/v1/central", tags=["FRS Central"])
-logger = logging.getLogger("frs.central.api")
 bearer = HTTPBearer(auto_error=False)
 password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 _RATE_WINDOWS: dict[str, deque[float]] = defaultdict(deque)
+_RATE_WINDOWS_LOCK = threading.Lock()
 _RATE_WINDOW_SECONDS = 60.0
 _RATE_MAX_REQUESTS = 60
+_RATE_DISTRIBUTED_ENABLED = os.getenv("OFP_CENTRAL_RATE_LIMIT_DISTRIBUTED", "").strip().lower() in {"1", "true", "yes", "on"}
 
+
+class RateLimiter:
+    """Rate limiter com suporte a múltiplas instâncias.
+
+    Usa o Supabase como backend distribuído quando
+    ``OFP_CENTRAL_RATE_LIMIT_DISTRIBUTED=1`` e as credenciais estão
+    configuradas. Caso contrário, recorre ao controle em memória local do
+    processo (fallback seguro para implantação com uma única instância).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def _now(self) -> float:
+        return time.monotonic()
+
+    def _cleanup_local(self, key: str, window: deque[float], now: float) -> None:
+        while window and now - window[0] > _RATE_WINDOW_SECONDS:
+            window.popleft()
+
+    def _local_check(self, key: str) -> bool:
+        now = self._now()
+        max_requests = int(globals().get("_RATE_MAX_REQUESTS", _RATE_MAX_REQUESTS))
+        with self._lock:
+            window = _RATE_WINDOWS[key]
+            self._cleanup_local(key, window, now)
+            if len(window) >= max_requests:
+                return False
+            window.append(now)
+            return True
+
+    def _supabase_check(self, key: str) -> bool | None:
+        """Retorna True (permitido), False (bloqueado) ou None (indisponível).
+
+        A verificação é feita por função RPC no Supabase (``frs_rate_limit_check``)
+        que insere o carimbo e conta a janela deslizante de forma atômica,
+        evitando condições de corrida entre múltiplas instâncias.
+        """
+        if not _RATE_DISTRIBUTED_ENABLED:
+            return None
+        try:
+            client = get_supabase_admin_client_cached()
+            response = client.rpc(
+                "frs_rate_limit_check",
+                {
+                    "p_key": key,
+                    "p_window_seconds": int(_RATE_WINDOW_SECONDS),
+                    "p_max_requests": int(_RATE_MAX_REQUESTS),
+                },
+            ).execute()
+            data = getattr(response, "data", None)
+            if isinstance(data, list):
+                return bool(data[0]) if data else None
+            if isinstance(data, bool):
+                return data
+            if data is not None:
+                return bool(data)
+            return None
+        except Exception:
+            return None
+
+    def check(self, key: str) -> bool:
+        """Retorna True se a requisição está dentro do limite, False caso contrário."""
+        resultado = self._supabase_check(key)
+        if resultado is not None:
+            return resultado
+        return self._local_check(key)
+
+
+_rate_limiter = RateLimiter()
+
+
+# Tabela Supabase necessária para rate limiting distribuído (apenas quando
+# OFP_CENTRAL_RATE_LIMIT_DISTRIBUTED=1). Criar manualmente no projeto Supabase:
+#   create table public.central_rate_limits (
+#     id uuid primary key default gen_random_uuid(),
+#     key text not null,
+#     created_at timestamptz not null default now()
+#   );
+#   create index central_rate_limits_key_created_idx
+#     on public.central_rate_limits (key, created_at);
+#   alter table public.central_rate_limits enable row level security;
+#   grant select, insert on public.central_rate_limits to service_role;
+# Não é uma migração do repositório: aplicar apenas no projeto Supabase remoto
+# com as credenciais do backend.
 
 class InstallationLoginIn(BaseModel):
     identificador_publico: str
@@ -132,16 +225,11 @@ def _bearer_token(
 
 def _rate_limit(client_key: str, x_forwarded_for: str = Header(default="")) -> None:
     source = str(x_forwarded_for or "").split(",")[0].strip() or client_key
-    now = time.monotonic()
-    window = _RATE_WINDOWS[source]
-    while window and now - window[0] > _RATE_WINDOW_SECONDS:
-        window.popleft()
-    if len(window) >= _RATE_MAX_REQUESTS:
+    if not _rate_limiter.check(source):
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "Limite de requisições excedido.",
         )
-    window.append(now)
 
 
 def _auth() -> CentralAuthentication:
@@ -178,11 +266,6 @@ def _map_error(exc: Exception) -> HTTPException:
         return HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc))
     if isinstance(exc, (IdentityProvisioningError, CentralQueueConflict, ValueError)):
         return HTTPException(status.HTTP_409_CONFLICT, str(exc))
-    logger.warning(
-        "Operação central indisponível: error=%s code=%s",
-        f"{type(exc).__module__}.{type(exc).__name__}",
-        str(getattr(exc, "code", "") or ""),
-    )
     return HTTPException(
         status.HTTP_503_SERVICE_UNAVAILABLE,
         "Operação central temporariamente indisponível.",
@@ -477,6 +560,138 @@ def ack_logistica(
         )
     except Exception as exc:
         raise _map_error(exc) from exc
+
+
+class OAuthAutorizarOut(BaseModel):
+    authorization_url: str
+    provider: str
+    oficina_id: str
+
+
+@router.get("/oauth/{provider}/autorizar", response_model=OAuthAutorizarOut)
+def autorizar_oauth(
+    provider: str,
+    oficina_id: str,
+    token: str = Depends(_bearer_token),
+) -> OAuthAutorizarOut:
+    try:
+        identity = _auth().require_installation(token)
+    except Exception as exc:
+        raise _map_error(exc) from exc
+    if str(identity.oficina_id) != oficina_id:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Oficina do token nao confere com a solicitada.",
+        )
+    if provider not in PROVIDERS_VALIDOS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Provedor nao suportado.")
+    try:
+        url = GerenciadorOAuth().gerar_url_autorizacao(oficina_id, provider)
+    except OAuthConfigurationError as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            str(exc),
+        ) from exc
+    except OAuthProviderError as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Provedor OAuth indisponível.",
+        ) from exc
+    except OAuthError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Nao foi possível gerar a URL de autorizacao.",
+        ) from exc
+    return OAuthAutorizarOut(
+        authorization_url=url,
+        provider=provider,
+        oficina_id=oficina_id,
+    )
+
+
+@router.get("/oauth/{provider}/callback")
+def callback_oauth(
+    provider: str,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    error_description: str | None = None,
+) -> dict[str, Any]:
+    if provider not in PROVIDERS_VALIDOS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Provedor nao suportado.")
+    if error:
+        return {
+            "status": "erro",
+            "error": error,
+            "error_description": error_description or "",
+            "provider": provider,
+        }
+    if not code and not state:
+        return {
+            "status": "disponivel",
+            "provider": provider,
+        }
+    if not code or not state:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Codigo ou estado ausente na resposta do provedor.",
+        )
+    try:
+        token = GerenciadorOAuth().trocar_codigo_por_token(provider, code, state)
+    except OAuthConfigurationError as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            str(exc),
+        ) from exc
+    except OAuthProviderError as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Provedor OAuth indisponível.",
+        ) from exc
+    except OAuthError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Falha ao processar callback OAuth.",
+        ) from exc
+    return {
+        "status": "ok",
+        "provider": provider,
+        "access_token_obtido": bool(token.access_token),
+        "refresh_token_obtido": bool(token.refresh_token),
+        "expires_at": token.expires_at.isoformat() if token.expires_at else None,
+        "scope": token.scope,
+    }
+
+
+@router.delete("/oauth/{provider}/{oficina_id}")
+def revogar_oauth(
+    provider: str,
+    oficina_id: str,
+    token: str = Depends(_bearer_token),
+) -> dict[str, Any]:
+    try:
+        identity = _auth().require_installation(token)
+    except Exception as exc:
+        raise _map_error(exc) from exc
+    if str(identity.oficina_id) != oficina_id:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Oficina do token nao confere com a solicitada.",
+        )
+    if provider not in PROVIDERS_VALIDOS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Provedor nao suportado.")
+    try:
+        revogado = GerenciadorOAuth().revogar_tokens(oficina_id, provider)
+    except Exception as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Nao foi possível revogar os tokens OAuth.",
+        ) from exc
+    return {"status": "revogado" if revogado else "nao_encontrado", "provider": provider, "oficina_id": oficina_id}
 
 
 @router.post("/webhooks/logistica")
