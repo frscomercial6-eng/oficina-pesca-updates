@@ -4,6 +4,7 @@ import base64
 import hmac
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -28,6 +29,7 @@ from infra.supabase_client import get_supabase_admin_client_cached
 
 
 router = APIRouter(prefix="/v1/central", tags=["FRS Central"])
+logger = logging.getLogger("frs.central.api")
 bearer = HTTPBearer(auto_error=False)
 password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 _RATE_WINDOWS: dict[str, deque[float]] = defaultdict(deque)
@@ -176,6 +178,11 @@ def _map_error(exc: Exception) -> HTTPException:
         return HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc))
     if isinstance(exc, (IdentityProvisioningError, CentralQueueConflict, ValueError)):
         return HTTPException(status.HTTP_409_CONFLICT, str(exc))
+    logger.warning(
+        "Operação central indisponível: error=%s code=%s",
+        f"{type(exc).__module__}.{type(exc).__name__}",
+        str(getattr(exc, "code", "") or ""),
+    )
     return HTTPException(
         status.HTTP_503_SERVICE_UNAVAILABLE,
         "Operação central temporariamente indisponível.",
