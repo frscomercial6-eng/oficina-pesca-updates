@@ -168,12 +168,26 @@ app = FastAPI(
     redoc_url=None,
 )
 
+_CORS_ORIGINS = [
+    origem.strip()
+    for origem in os.environ.get(
+        "OFP_CENTRAL_CORS_ORIGINS",
+        "https://oficinapescasystem.web.app",
+    ).split(",")
+    if origem.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "Idempotency-Key",
+        "X-FRS-Webhook-Secret",
+        "X-FRS-Admin-Key",
+    ],
 )
 
 # Templates HTML (interface web/mobile)
@@ -1409,12 +1423,26 @@ app = FastAPI(
     redoc_url=None,
 )
 
+_CORS_ORIGINS = [
+    origem.strip()
+    for origem in os.environ.get(
+        "OFP_CENTRAL_CORS_ORIGINS",
+        "https://oficinapescasystem.web.app",
+    ).split(",")
+    if origem.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "Idempotency-Key",
+        "X-FRS-Webhook-Secret",
+        "X-FRS-Admin-Key",
+    ],
 )
 
 # Templates HTML (interface web/mobile)
@@ -2239,6 +2267,106 @@ async def on_shutdown():
 
 
 # ─── ENTRY POINT ─────────────────────────────────────────────────────────────
+from infra.central_api import router as central_router
+
+app.include_router(central_router)
+
+
+@app.get("/api/licenca-status", tags=["Sistema"])
+async def api_licenca_status_final():
+    from config import obter_status_acesso_centralizado
+
+    return obter_status_acesso_centralizado()
+
+
+@app.get("/api/licencas/status-email", tags=["Licencas"])
+async def api_licenca_status_por_email_final(email: str):
+    """Mantém o contrato legado consumido pelo APK."""
+    return _status_licenca_por_email(email)
+
+
+@app.get("/api/health", tags=["Sistema"])
+async def api_health_final():
+    return _coletar_saude_sistema()
+
+
+@app.post("/api/licencas/gerar/oficina", tags=["Licencas"])
+async def api_gerar_licenca_oficina_hub_final(
+    request: Request, body: HubLicencaIn
+):
+    """Mantém o endpoint administrativo existente no app definitivo."""
+    _validar_hub_api_key(request)
+    programa = str(body.programa or "Oficina_Pesca").strip()
+    if programa != "Oficina_Pesca":
+        raise HTTPException(
+            status_code=400,
+            detail="Este endpoint gera apenas licenca do modulo Oficina_Pesca.",
+        )
+    hwid = normalizar_chave_instalacao(str(body.hwid or ""))
+    if not hwid.startswith("OFP-INST-"):
+        raise HTTPException(
+            status_code=400,
+            detail="HWID invalido. Esperado OFP-INST-...",
+        )
+    dias = (
+        body.dias_validade
+        if body.dias_validade is not None
+        else _dias_por_plano(body.plano)
+    )
+    if dias is None:
+        validade = "PERMANENTE"
+        tipo = "PERMANENTE"
+    else:
+        if int(dias) <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="dias_validade deve ser maior que zero.",
+            )
+        validade = (datetime.now().date() + timedelta(days=int(dias))).isoformat()
+        tipo = str(body.tipo_licenca or "").strip().upper()
+    chave = gerar_chave_licenca(
+        cliente=str(body.cliente or "").strip(),
+        dias_validade=None if validade == "PERMANENTE" else int(dias),
+        tipo_licenca=tipo,
+        chave_instalacao=hwid,
+    )
+    hash_pub = gerar_hash_publico_licenca(chave)
+    _registrar_licenca_hub_db(
+        chave,
+        validade,
+        hwid,
+        email=str(body.email or ""),
+        cliente=str(body.cliente or ""),
+        tipo=tipo,
+        plano=str(body.plano or ""),
+    )
+    _registrar_licenca_hub_log(
+        {
+            "ts": datetime.now().isoformat(),
+            "programa": programa,
+            "cliente": str(body.cliente or "").strip(),
+            "hwid": hwid,
+            "plano": str(body.plano or "").strip().upper(),
+            "validade": validade,
+            "transactionId": str(body.transactionId or "").strip(),
+            "email": str(body.email or "").strip(),
+            "source": str(body.source or "hub_gas").strip(),
+            "chave": chave,
+            "hash_publico": hash_pub,
+        }
+    )
+    return {
+        "ok": True,
+        "message": "Licenca gerada com sucesso.",
+        "programa": programa,
+        "plano": str(body.plano or "").strip().upper(),
+        "validade": validade,
+        "chave": chave,
+        "license_key": chave,
+        "hash_publico": hash_pub,
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Servidor Oficina de Pesca")
     parser.add_argument(

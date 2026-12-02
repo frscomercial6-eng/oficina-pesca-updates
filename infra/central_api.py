@@ -1,0 +1,622 @@
+from __future__ import annotations
+
+import base64
+import hmac
+import hashlib
+import json
+import os
+import re
+import time
+from collections import defaultdict, deque
+from typing import Any
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from passlib.context import CryptContext
+from pydantic import BaseModel, Field
+
+from infra.central_auth import (
+    CentralAuthentication,
+    CentralAuthenticationError,
+)
+from infra.central_queue_service import CentralQueueConflict, CentralQueueService
+from infra.identity_provisioning import (
+    IdentityProvisioningError,
+    get_identity_provisioning_service,
+)
+from infra.supabase_client import get_supabase_admin_client_cached
+
+
+router = APIRouter(prefix="/v1/central", tags=["FRS Central"])
+bearer = HTTPBearer(auto_error=False)
+password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+_RATE_WINDOWS: dict[str, deque[float]] = defaultdict(deque)
+_RATE_WINDOW_SECONDS = 60.0
+_RATE_MAX_REQUESTS = 60
+
+
+class InstallationLoginIn(BaseModel):
+    identificador_publico: str
+    credencial_instalacao: str
+    identificacao_tecnica: str
+    versao_sessao: int = Field(ge=1)
+
+
+class ApkLoginIn(BaseModel):
+    email: str
+    senha: str
+    oficina_id: str | None = None
+
+
+class OficinaIn(BaseModel):
+    nome: str
+    documento: str | None = None
+    email: str | None = None
+    fuso_horario: str = "America/Sao_Paulo"
+
+
+class InstalacaoIn(BaseModel):
+    oficina_id: str
+    identificador_publico: str | None = None
+    apelido: str | None = None
+
+
+class UsuarioOficinaIn(BaseModel):
+    usuario_id: str
+    perfil: str
+
+
+class RevogarIn(BaseModel):
+    motivo: str = Field(default="", max_length=500)
+
+
+class ApkClienteIn(BaseModel):
+    nome: str = Field(min_length=1, max_length=200)
+    telefone: str = Field(default="", max_length=40)
+    endereco: str = Field(default="", max_length=500)
+
+
+class ApkEquipamentoIn(BaseModel):
+    equipamento: str = Field(min_length=1, max_length=200)
+    defeito: str = Field(min_length=1, max_length=500)
+    itens: list[list[Any]] = Field(default_factory=list, max_length=50)
+    opcional: float = 0
+    frete: float = 0
+    desconto: float = 0
+    prazo: str = Field(default="7 dias úteis", max_length=80)
+    obs: str = Field(default="", max_length=1000)
+
+
+class ApkRequestPayloadIn(BaseModel):
+    cliente: ApkClienteIn
+    equipamentos: list[ApkEquipamentoIn] = Field(min_length=1, max_length=10)
+
+
+class ApkRequestIn(BaseModel):
+    payload: ApkRequestPayloadIn
+
+
+class ApkAckIn(BaseModel):
+    os_id: int = Field(gt=0)
+    claim_id: str
+    fencing_version: int = Field(ge=1)
+
+
+class LogisticaAckIn(BaseModel):
+    claim_id: str
+    fencing_version: int = Field(ge=1)
+
+
+class WebhookEventIn(BaseModel):
+    oficina_id: str
+    provider: str
+    provider_event_id: str
+    provider_operation_id: str | None = None
+    tipo: str
+    payload: dict[str, Any]
+
+
+class OfficeEmailIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+def _bearer_token(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+) -> str:
+    if credentials is None or not str(credentials.credentials or "").strip():
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Token ausente.")
+    return str(credentials.credentials).strip()
+
+
+def _rate_limit(client_key: str, x_forwarded_for: str = Header(default="")) -> None:
+    source = str(x_forwarded_for or "").split(",")[0].strip() or client_key
+    now = time.monotonic()
+    window = _RATE_WINDOWS[source]
+    while window and now - window[0] > _RATE_WINDOW_SECONDS:
+        window.popleft()
+    if len(window) >= _RATE_MAX_REQUESTS:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Limite de requisições excedido.",
+        )
+    window.append(now)
+
+
+def _auth() -> CentralAuthentication:
+    try:
+        return CentralAuthentication(get_identity_provisioning_service())
+    except Exception as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Backend central não configurado.",
+        ) from exc
+
+
+def _queues() -> CentralQueueService:
+    try:
+        return CentralQueueService(get_supabase_admin_client_cached())
+    except Exception as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Supabase administrativo indisponível.",
+        ) from exc
+
+
+def _require_admin_key(x_frs_admin_key: str = Header(default="")) -> str:
+    expected = os.getenv("OFP_CENTRAL_ADMIN_API_KEY", "").strip()
+    supplied = str(x_frs_admin_key or "").strip()
+    if not expected or not supplied or not hmac.compare_digest(expected, supplied):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Administrador central inválido.")
+    _rate_limit("admin")
+    return "backend-admin"
+
+
+def _map_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, CentralAuthenticationError):
+        return HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc))
+    if isinstance(exc, (IdentityProvisioningError, CentralQueueConflict, ValueError)):
+        return HTTPException(status.HTTP_409_CONFLICT, str(exc))
+    return HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        "Operação central temporariamente indisponível.",
+    )
+
+
+@router.post("/auth/instalacao")
+def autenticar_instalacao(body: InstallationLoginIn) -> dict[str, str]:
+    _rate_limit(f"installation:{body.identificador_publico}")
+    try:
+        return _auth().authenticate_installation(**body.model_dump())
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/auth/apk")
+def autenticar_apk(body: ApkLoginIn) -> dict[str, Any]:
+    _rate_limit(f"apk:{body.email.strip().lower()}")
+    def check_hash(stored_hash: str):
+        if not stored_hash:
+            return False
+        try:
+            return password_context.verify(body.senha, stored_hash)
+        except Exception:
+            return False
+
+    try:
+        return _auth().authenticate_apk_user(
+            email=body.email,
+            senha_hash_checker=check_hash,
+            oficina_id=body.oficina_id,
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/admin/oficinas")
+def criar_oficina(
+    body: OficinaIn,
+    actor: str = Depends(_require_admin_key),
+) -> dict[str, Any]:
+    try:
+        service = get_identity_provisioning_service()
+        return service.provisionar_oficina(**body.model_dump(), actor=actor)
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/admin/instalacoes")
+def criar_instalacao(
+    body: InstalacaoIn,
+    actor: str = Depends(_require_admin_key),
+) -> dict[str, Any]:
+    try:
+        service = get_identity_provisioning_service()
+        result = service.emitir_credencial_instalacao(
+            **body.model_dump(),
+            actor=actor,
+        )
+        return result
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/admin/oficinas/{oficina_id}/usuarios")
+def vincular_usuario(
+    oficina_id: str,
+    body: UsuarioOficinaIn,
+    actor: str = Depends(_require_admin_key),
+) -> dict[str, Any]:
+    try:
+        service = get_identity_provisioning_service()
+        return service.vincular_usuario_oficina(
+            oficina_id=oficina_id,
+            **body.model_dump(),
+            actor=actor,
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/admin/oficinas/{oficina_id}/usuarios/{usuario_id}/revogar")
+def revogar_usuario(
+    oficina_id: str,
+    usuario_id: str,
+    body: RevogarIn,
+    actor: str = Depends(_require_admin_key),
+) -> dict[str, Any]:
+    try:
+        return get_identity_provisioning_service().revogar_usuario_oficina(
+            oficina_id=oficina_id,
+            usuario_id=usuario_id,
+            motivo=body.motivo,
+            actor=actor,
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/admin/dispositivos/{dispositivo_id}/revogar")
+def revogar_dispositivo(
+    dispositivo_id: str,
+    body: RevogarIn,
+    actor: str = Depends(_require_admin_key),
+) -> dict[str, Any]:
+    try:
+        return get_identity_provisioning_service().revogar_dispositivo(
+            dispositivo_id=dispositivo_id,
+            motivo=body.motivo,
+            actor=actor,
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/admin/instalacoes/{instalacao_id}/revogar")
+def revogar_instalacao(
+    instalacao_id: str,
+    body: RevogarIn,
+    actor: str = Depends(_require_admin_key),
+) -> dict[str, Any]:
+    try:
+        return get_identity_provisioning_service().revogar_instalacao(
+            instalacao_id=instalacao_id,
+            motivo=body.motivo,
+            actor=actor,
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/apk/solicitacoes", status_code=status.HTTP_202_ACCEPTED)
+def criar_solicitacao_apk(
+    body: ApkRequestIn,
+    idempotency_key: str = Header(alias="Idempotency-Key", min_length=16),
+    token: str = Depends(_bearer_token),
+) -> dict[str, Any]:
+    try:
+        principal = _auth().require_apk_user(token)
+        usuario_id = principal.subject.removeprefix("usuario:")
+        return _queues().enqueue_apk_request(
+            oficina_id=principal.oficina_id,
+            usuario_id=usuario_id,
+            idempotency_key=idempotency_key,
+            payload=body.payload.model_dump(),
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.get("/apk/solicitacoes")
+def listar_solicitacoes_apk(
+    token: str = Depends(_bearer_token),
+) -> list[dict[str, Any]]:
+    try:
+        principal = _auth().require_apk_user(token)
+        usuario_id = principal.subject.removeprefix("usuario:")
+        return _queues().list_apk_requests(
+            oficina_id=principal.oficina_id,
+            usuario_id=usuario_id,
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/desktop/solicitacoes/claim")
+def claim_solicitacao(
+    token: str = Depends(_bearer_token),
+) -> dict[str, Any]:
+    try:
+        identity = _auth().require_installation(token)
+        row = _queues().claim_apk_request(
+            oficina_id=identity.oficina_id,
+            instalacao_id=identity.instalacao_id,
+        )
+        return {"item": row}
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/desktop/oficina/email")
+def sincronizar_email_oficina(
+    body: OfficeEmailIn,
+    token: str = Depends(_bearer_token),
+) -> dict[str, Any]:
+    try:
+        identity = _auth().require_installation(token)
+        raw_email = str(body.email or "").strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", raw_email):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "E-mail inválido.")
+        client = get_supabase_admin_client_cached()
+        current = (
+            client.table("oficinas")
+            .select("id,email,status,excluido_em")
+            .eq("id", identity.oficina_id)
+            .limit(1)
+            .execute()
+        )
+        rows = list(getattr(current, "data", None) or [])
+        if (
+            not rows
+            or rows[0].get("excluido_em")
+            or str(rows[0].get("status") or "") != "ATIVA"
+        ):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "Oficina não está ativa.",
+            )
+        email = raw_email
+        if str(rows[0].get("email") or "").strip().lower() != email:
+            updated = (
+                client.table("oficinas")
+                .update({"email": email})
+                .eq("id", identity.oficina_id)
+                .execute()
+            )
+            updated_rows = list(getattr(updated, "data", None) or [])
+            if not updated_rows:
+                raise HTTPException(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "Não foi possível atualizar o e-mail central.",
+                )
+        client.table("auditoria_central").insert(
+            {
+                "oficina_id": identity.oficina_id,
+                "instalacao_id": identity.instalacao_id,
+                "dispositivo_id": identity.dispositivo_id,
+                "actor": f"instalacao:{identity.instalacao_id}",
+                "acao": "email_oficina_sincronizado",
+                "entidade": "oficinas",
+                "entidade_id": identity.oficina_id,
+                "detalhe": {},
+            }
+        ).execute()
+        return {
+            "ok": True,
+            "oficina_id": identity.oficina_id,
+            "instalacao_id": identity.instalacao_id,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/desktop/solicitacoes/{solicitacao_id}/ack")
+def ack_solicitacao(
+    solicitacao_id: str,
+    body: ApkAckIn,
+    token: str = Depends(_bearer_token),
+) -> dict[str, Any]:
+    try:
+        identity = _auth().require_installation(token)
+        return _queues().ack_apk_request(
+            request_id=solicitacao_id,
+            oficina_id=identity.oficina_id,
+            instalacao_id=identity.instalacao_id,
+            **body.model_dump(),
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/desktop/logistica/claim")
+def claim_logistica(
+    token: str = Depends(_bearer_token),
+) -> dict[str, Any]:
+    try:
+        identity = _auth().require_installation(token)
+        row = _queues().claim_logistics_event(
+            oficina_id=identity.oficina_id,
+            instalacao_id=identity.instalacao_id,
+        )
+        return {"item": row}
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/desktop/logistica/{evento_id}/ack")
+def ack_logistica(
+    evento_id: str,
+    body: LogisticaAckIn,
+    token: str = Depends(_bearer_token),
+) -> dict[str, Any]:
+    try:
+        identity = _auth().require_installation(token)
+        return _queues().ack_logistics_event(
+            event_id=evento_id,
+            oficina_id=identity.oficina_id,
+            instalacao_id=identity.instalacao_id,
+            **body.model_dump(),
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/webhooks/logistica")
+def receber_evento_logistico(
+    body: WebhookEventIn,
+    x_frs_webhook_secret: str = Header(default=""),
+) -> dict[str, Any]:
+    _rate_limit(f"webhook:{body.provider}:{body.provider_event_id}")
+    expected = os.getenv("OFP_CENTRAL_LOGISTICA_WEBHOOK_SECRET", "").strip()
+    supplied = str(x_frs_webhook_secret or "").strip()
+    if not expected or not hmac.compare_digest(expected, supplied):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Webhook não autorizado.")
+    try:
+        return _queues().enqueue_logistics_event(
+            oficina_id=body.oficina_id,
+            provider=body.provider,
+            provider_event_id=body.provider_event_id,
+            provider_operation_id=body.provider_operation_id,
+            event_type=body.tipo,
+            payload=body.payload,
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+def _decode_provider_payload(raw: bytes) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Payload de webhook inválido.",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Payload de webhook deve ser um objeto.",
+        )
+    return payload
+
+
+def _verify_webhook_signature(
+    raw: bytes,
+    received: str,
+    secret: str,
+    *,
+    encoding: str,
+) -> None:
+    if not secret or not received:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Webhook não configurado ou assinatura ausente.",
+        )
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        raw,
+        hashlib.sha256,
+    ).digest()
+    expected = (
+        base64.b64encode(digest).decode("ascii")
+        if encoding == "base64"
+        else digest.hex()
+    )
+    if not hmac.compare_digest(expected, received.strip()):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Assinatura de webhook inválida.",
+        )
+
+
+@router.post("/webhooks/melhor-envio/{oficina_id}")
+async def receber_webhook_melhor_envio(
+    oficina_id: str,
+    request: Request,
+    x_me_signature: str = Header(default=""),
+) -> dict[str, Any]:
+    raw = await request.body()
+    _rate_limit(f"melhor-envio:{oficina_id}")
+    _verify_webhook_signature(
+        raw,
+        x_me_signature,
+        os.getenv("OFP_MELHOR_ENVIO_WEBHOOK_SECRET", "").strip(),
+        encoding="base64",
+    )
+    payload = _decode_provider_payload(raw)
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Webhook Melhor Envio sem data.",
+        )
+    event = str(payload.get("event") or "").strip()
+    order_id = str(data.get("id") or "").strip()
+    if not event or not order_id:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Evento Melhor Envio incompleto.",
+        )
+    try:
+        return _queues().enqueue_logistics_event(
+            oficina_id=oficina_id,
+            provider="melhor_envio",
+            provider_event_id=f"{event}:{order_id}",
+            provider_operation_id=order_id,
+            event_type=event,
+            payload={"event": event, "data": data},
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
+
+
+@router.post("/webhooks/superfrete/{oficina_id}")
+async def receber_webhook_superfrete(
+    oficina_id: str,
+    request: Request,
+    x_me_signature: str = Header(default=""),
+) -> dict[str, Any]:
+    raw = await request.body()
+    _rate_limit(f"superfrete:{oficina_id}")
+    _verify_webhook_signature(
+        raw,
+        x_me_signature,
+        os.getenv("OFP_SUPERFRETE_WEBHOOK_SECRET", "").strip(),
+        encoding="hex",
+    )
+    payload = _decode_provider_payload(raw)
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Webhook SuperFrete sem data.",
+        )
+    event = str(payload.get("event") or "").strip()
+    order_id = str(data.get("id") or "").strip()
+    if not event or not order_id:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Evento SuperFrete incompleto.",
+        )
+    try:
+        return _queues().enqueue_logistics_event(
+            oficina_id=oficina_id,
+            provider="superfrete",
+            provider_event_id=f"{event}:{order_id}",
+            provider_operation_id=order_id,
+            event_type=event,
+            payload={"event": event, "data": data},
+        )
+    except Exception as exc:
+        raise _map_error(exc) from exc
