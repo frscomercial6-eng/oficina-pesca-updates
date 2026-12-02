@@ -54,7 +54,7 @@ def resolverPainelInternoUrl = {
 }
 def enforcedMobilePublicUrl = resolverPainelInternoUrl()
 def resolverLicenseApiBaseUrl = {
-    def fallback = 'https://oficina-pesca-updates2.onrender.com'
+    def fallback = 'https://oficina-pesca-updates2-4.onrender.com'
     def raw = (System.getenv('OFP_LICENSE_API_BASE_URL') ?: cfgValue('servidor_url', fallback)).trim()
     if (!raw) {
         return fallback

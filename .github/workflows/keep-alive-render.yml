@@ -26,7 +26,7 @@ jobs:
     steps:
       - name: Ping /health da API no Render
         env:
-          URL_PADRAO: "https://oficina-pesca-updates2.onrender.com"
+          URL_PADRAO: "https://oficina-pesca-updates2-4.onrender.com"
           URL_VAR: ${{ vars.RENDER_KEEP_ALIVE_URL }}
           URL_INPUT: ${{ github.event.inputs.url }}
         run: |
