@@ -153,10 +153,22 @@ def _encerrar_discovery_udp() -> None:
     _DISCOVERY_STOP_EVENT.set()
 
 # ─── CONFIGURAÇÃO JWT ────────────────────────────────────────────────────────
-JWT_SECRET = os.environ.get(
-    "OFP_JWT_SECRET",
-    _CFG.get("servidor", "jwt_secret", fallback="OFP-JWT-ALTERAR-EM-PRODUCAO")
-)
+_APP_ENV = os.environ.get("APP_ENV", "").strip().lower()
+_JWT_SECRET_ENV = os.environ.get("OFP_JWT_SECRET", "").strip()
+_FALLBACK_CONHECIDO = "OFP-JWT-ALTERAR-EM-PRODUCAO"
+
+if _APP_ENV == "production":
+    if not _JWT_SECRET_ENV or _JWT_SECRET_ENV == _FALLBACK_CONHECIDO:
+        raise RuntimeError(
+            "OFP_JWT_SECRET nao configurada ou insegura. "
+            "Defina a variavel de ambiente antes de iniciar o servidor em producao."
+        )
+else:
+    # Desenvolvimento local: preserva o funcionamento existente.
+    if not _JWT_SECRET_ENV:
+        _JWT_SECRET_ENV = _CFG.get("servidor", "jwt_secret", fallback="dev-secret-local")
+
+JWT_SECRET = _JWT_SECRET_ENV
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HORAS = 8
 
@@ -1408,10 +1420,22 @@ _ZEROCONF_INSTANCE = None
 _ZEROCONF_SERVICE_INFO = None
 
 # ─── CONFIGURAÇÃO JWT ────────────────────────────────────────────────────────
-JWT_SECRET = os.environ.get(
-    "OFP_JWT_SECRET",
-    _CFG.get("servidor", "jwt_secret", fallback="OFP-JWT-ALTERAR-EM-PRODUCAO")
-)
+_APP_ENV = os.environ.get("APP_ENV", "").strip().lower()
+_JWT_SECRET_ENV = os.environ.get("OFP_JWT_SECRET", "").strip()
+_FALLBACK_CONHECIDO = "OFP-JWT-ALTERAR-EM-PRODUCAO"
+
+if _APP_ENV == "production":
+    if not _JWT_SECRET_ENV or _JWT_SECRET_ENV == _FALLBACK_CONHECIDO:
+        raise RuntimeError(
+            "OFP_JWT_SECRET nao configurada ou insegura. "
+            "Defina a variavel de ambiente antes de iniciar o servidor em producao."
+        )
+else:
+    # Desenvolvimento local: preserva o funcionamento existente.
+    if not _JWT_SECRET_ENV:
+        _JWT_SECRET_ENV = _CFG.get("servidor", "jwt_secret", fallback="dev-secret-local")
+
+JWT_SECRET = _JWT_SECRET_ENV
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HORAS = 8
 
