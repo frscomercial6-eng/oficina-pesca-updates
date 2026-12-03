@@ -65,9 +65,33 @@ def _iniciar_keep_alive_render() -> None:
     ).start()
     print(f"[keep-alive] ping automático ativo ({KEEP_ALIVE_INTERVAL_SEG}s) -> {alvo}")
 
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "dev-secret-key")
+# Detecao de ambiente: nunca assume desenvolvimento por omissao.
+# Render define RENDER ou RENDER_EXTERNAL_URL automaticamente no servico.
+_APP_ENV = os.getenv("APP_ENV", "").strip().lower()
+_IS_RENDER = bool(os.getenv("RENDER")) or bool(os.getenv("RENDER_EXTERNAL_URL"))
+
+if not _APP_ENV:
+    # Ausencia de APP_ENV e tratado como producao (fail-safe):
+    # nunca permite desenvolvimento implicitamente.
+    _APP_ENV = "production"
+
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "60"))
+
+_JWT_SECRET_ENV = os.getenv("JWT_SECRET_KEY", "").strip()
+
+_DESENVOLVIMENTO_EXPLICITO = _APP_ENV in ("development", "dev", "testing", "test")
+
+if _DESENVOLVIMENTO_EXPLICITO:
+    if not _JWT_SECRET_ENV:
+        _JWT_SECRET_ENV = "dev-secret-key"
+elif not _JWT_SECRET_ENV:
+    raise RuntimeError(
+        "JWT_SECRET_KEY nao configurada. Defina a variavel de ambiente "
+        "antes de iniciar a API em producao."
+    )
+
+SECRET_KEY = _JWT_SECRET_ENV
 
 
 class LoginPayload(BaseModel):
