@@ -578,6 +578,19 @@ async def get_admin(
     return payload
 
 
+def _filtrar_custo_produtos(produtos, usuario):
+    """Remove preco_custo, margem e lucro quando o usuario nao e ADMIN."""
+    role = str((usuario or {}).get("role", "")).upper()
+    if role == "ADMIN":
+        return produtos
+    campos_sensiveis = {"preco_custo", "margem", "lucro"}
+    resultado = []
+    for produto in produtos:
+        filtrado = {chave: valor for chave, valor in produto.items() if chave not in campos_sensiveis}
+        resultado.append(filtrado)
+    return resultado
+
+
 # ─── MIDDLEWARE: redireciona /web para login se sem cookie ───────────────────
 def _checar_cookie(request: Request) -> Optional[dict]:
     cookie = request.cookies.get("ofp_token", "")
@@ -1019,7 +1032,7 @@ async def api_listar_produtos(user=Depends(get_user)):
         cur.execute("SELECT id,nome,preco_custo,preco_venda,estoque FROM produtos ORDER BY nome")
         rows = cur.fetchall()
     keys = ["id","nome","preco_custo","preco_venda","estoque"]
-    return [dict(zip(keys, r)) for r in rows]
+    return _filtrar_custo_produtos([dict(zip(keys, r)) for r in rows], user)
 
 
 @app.post("/api/produtos", status_code=201, tags=["Produtos"])
@@ -1652,6 +1665,19 @@ async def get_admin(
     return payload
 
 
+def _filtrar_custo_produtos(produtos, usuario):
+    """Remove preco_custo, margem e lucro quando o usuario nao e ADMIN."""
+    role = str((usuario or {}).get("role", "")).upper()
+    if role == "ADMIN":
+        return produtos
+    campos_sensiveis = {"preco_custo", "margem", "lucro"}
+    resultado = []
+    for produto in produtos:
+        filtrado = {chave: valor for chave, valor in produto.items() if chave not in campos_sensiveis}
+        resultado.append(filtrado)
+    return resultado
+
+
 # ─── MIDDLEWARE: redireciona /web para login se sem cookie ───────────────────
 def _checar_cookie(request: Request) -> Optional[dict]:
     cookie = request.cookies.get("ofp_token", "")
@@ -2007,7 +2033,7 @@ async def api_listar_produtos(user=Depends(get_user)):
         cur.execute("SELECT id,nome,preco_custo,preco_venda,estoque FROM produtos ORDER BY nome")
         rows = cur.fetchall()
     keys = ["id","nome","preco_custo","preco_venda","estoque"]
-    return [dict(zip(keys, r)) for r in rows]
+    return _filtrar_custo_produtos([dict(zip(keys, r)) for r in rows], user)
 
 
 @app.post("/api/produtos", status_code=201, tags=["Produtos"])
