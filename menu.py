@@ -329,6 +329,9 @@ class FrmProdutos(ctk.CTkToplevel):
         self.tabela.column("ncm", width=110, anchor="center")
         self.tabela.column("compat", width=220)
         self.tabela.column("qtd_min", width=90, anchor="center")
+        if str(getattr(self, "role", "VENDEDOR")).upper() != "ADMIN":
+            self.tabela.column("custo", width=0, stretch=False)
+            self.tabela.column("margem", width=0, stretch=False)
         self.tabela.pack(pady=20, padx=20, fill="both", expand=True)
 
         self.tabela.bind("<Double-1>", self.selecionar_produto)
@@ -535,10 +538,14 @@ class FrmProdutos(ctk.CTkToplevel):
                 for linha in cursor.fetchall():
                     id_p, nome, custo, venda, qtd, ncm, compat, qtd_min = linha
                     margem = ((venda - custo) / custo * 100) if custo > 0 else 0
+                    if str(getattr(self, "role", "VENDEDOR")).upper() == "ADMIN":
+                        valores = (id_p, nome, f"{custo:.2f}", f"{venda:.2f}", f"{margem:.1f}%", qtd, ncm, compat, qtd_min)
+                    else:
+                        valores = (id_p, nome, "", f"{venda:.2f}", "", qtd, ncm, compat, qtd_min)
                     self.tabela.insert(
                         "",
                         "end",
-                        values=(id_p, nome, f"{custo:.2f}", f"{venda:.2f}", f"{margem:.1f}%", qtd, ncm, compat, qtd_min),
+                        values=valores,
                     )
         except Exception as e:
             logger.exception("Erro ao carregar produtos: %s", e)

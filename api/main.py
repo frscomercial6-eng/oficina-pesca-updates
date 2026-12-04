@@ -6,9 +6,10 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from collections import defaultdict, deque
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
@@ -22,6 +23,41 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 app = FastAPI(title="Oficina Pesca API", version="0.1.0")
 security = HTTPBearer(auto_error=False)
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+# ---------------------------------------------------------------------------
+# Rate limiter simples para endpoints sensíveis (/auth/login, /seed/admin).
+# Usa janela deslizante em memória (fallback seguro para instância única).
+# ---------------------------------------------------------------------------
+import threading as _threading
+import time as _time
+from collections import defaultdict as _defaultdict
+from collections import deque as _deque
+
+_RATE_WINDOWS: dict[str, deque] = _defaultdict(deque)
+_RATE_WINDOWS_LOCK = _threading.Lock()
+_RATE_WINDOW_SECONDS = 60.0
+_RATE_MAX_REQUESTS = 10
+
+
+def _rate_limiter_check(client_key: str) -> bool:
+    now = _time.monotonic()
+    with _RATE_WINDOWS_LOCK:
+        window = _RATE_WINDOWS[client_key]
+        while window and now - window[0] > _RATE_WINDOW_SECONDS:
+            window.popleft()
+        if len(window) >= _RATE_MAX_REQUESTS:
+            return False
+        window.append(now)
+        return True
+
+
+def _require_rate_limit(client_key: str) -> None:
+    if not _rate_limiter_check(client_key):
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Limite de requisições excedido.",
+        )
+
 
 # ---------------------------------------------------------------------------
 # Keep-alive do Render (plano gratuito): a instância dorme após ~15 min sem
@@ -164,6 +200,34 @@ def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(
     return {"user_id": payload.get("sub"), "payload": payload}
 
 
+async def _usuario_tem_perfil_admin(user_id: str) -> bool:
+    client = get_supabase_client_cached()
+    response = client.table("usuarios").select("perfil").eq("id", user_id).limit(1).execute()
+    rows = getattr(response, "data", None) or []
+    if not rows:
+        return False
+    return str(rows[0].get("perfil", "")).lower() == "admin"
+
+
+async def _existe_admin_no_sistema() -> bool:
+    client = get_supabase_client_cached()
+    response = client.table("usuarios").select("id").eq("perfil", "admin").limit(1).execute()
+    rows = getattr(response, "data", None) or []
+    return len(rows) > 0
+
+
+async def get_current_admin(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+) -> dict[str, Any]:
+    payload = verify_token(credentials)
+    user_id = payload.get("sub")
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token inválido")
+    if not await _usuario_tem_perfil_admin(user_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Acesso restrito a ADMIN")
+    return {"user_id": user_id, "payload": payload}
+
+
 def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
 
@@ -242,7 +306,11 @@ def api_licenca_status_por_email(email: str) -> dict[str, Any]:
 
 
 @app.post("/auth/login", response_model=TokenResponse)
-def login(payload: LoginPayload) -> dict[str, Any]:
+def login(
+    payload: LoginPayload,
+    request: Request,
+) -> dict[str, Any]:
+    _require_rate_limit(f"login:{payload.email.strip().lower()}")
     client = get_supabase_client_cached()
     response = client.table("usuarios").select("id, nome, email, perfil, senha_hash").eq("email", payload.email).limit(1).execute()
     rows = getattr(response, "data", None) or []
@@ -318,8 +386,32 @@ def delete_ordem(ordem_id: str, user: dict[str, Any] = Depends(get_current_user)
 
 
 @app.post("/seed/admin")
-def seed_admin(payload: SeedUserPayload) -> dict[str, Any]:
+async def seed_admin(
+    payload: SeedUserPayload,
+    request: Request,
+    user: dict[str, Any] | None = Depends(get_current_user),
+) -> dict[str, Any]:
+    _require_rate_limit(f"seed:{payload.email.strip().lower()}")
     client = get_supabase_client_cached()
+
+    if await _existe_admin_no_sistema():
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Autenticação necessária para criar administrador",
+            )
+        if not await _usuario_tem_perfil_admin(user["user_id"]):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Apenas ADMIN pode criar outro administrador",
+            )
+    else:
+        if user is not None and not await _usuario_tem_perfil_admin(user["user_id"]):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Apenas ADMIN pode criar outro administrador",
+            )
+
     existing = client.table("usuarios").select("id").eq("email", payload.email).limit(1).execute()
     if getattr(existing, "data", None):
         return {"ok": True, "message": "Usuário já existe", "email": payload.email}
@@ -328,7 +420,7 @@ def seed_admin(payload: SeedUserPayload) -> dict[str, Any]:
         "nome": payload.nome,
         "email": payload.email,
         "senha_hash": get_password_hash(payload.senha),
-        "perfil": payload.perfil,
+        "perfil": "admin",
         "ativo": True,
     }
     inserted = client.table("usuarios").insert(row).execute()

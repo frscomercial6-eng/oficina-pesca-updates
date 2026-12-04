@@ -884,7 +884,11 @@ async def api_listar_clientes(user=Depends(get_user)):
 async def api_get_cliente(cliente_id: int, user=Depends(get_user)):
     with get_db_connection() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT * FROM clientes WHERE id=?", (cliente_id,))
+        cur.execute(
+            "SELECT id,nome,telefone,email,cep,rua,numero,bairro,cidade,estado,data_cadastro "
+            "FROM clientes WHERE id=?",
+            (cliente_id,)
+        )
         row = cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Cliente não encontrado.")
@@ -979,7 +983,7 @@ async def api_atualizar_status(orcamento_id: int, body: OrcamentoStatusIn, user=
 async def api_listar_financeiro(
     data_inicio: Optional[str] = None,
     data_fim: Optional[str] = None,
-    user=Depends(get_user)
+    user=Depends(get_admin)
 ):
     with get_db_connection() as conn:
         cur = conn.cursor()
@@ -993,7 +997,7 @@ async def api_listar_financeiro(
 
 
 @app.get("/api/financeiro/saldo", tags=["Financeiro"])
-async def api_saldo(user=Depends(get_user)):
+async def api_saldo(user=Depends(get_admin)):
     with get_db_connection() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -1010,7 +1014,7 @@ async def api_saldo(user=Depends(get_user)):
 
 
 @app.post("/api/financeiro", status_code=201, tags=["Financeiro"])
-async def api_lancar(lancamento: LancamentoIn, user=Depends(get_user)):
+async def api_lancar(lancamento: LancamentoIn, user=Depends(get_admin)):
     data = lancamento.data or datetime.now().strftime("%d/%m/%Y")
     with get_db_connection() as conn:
         cur = conn.cursor()
@@ -1059,7 +1063,10 @@ async def api_dados_oficina(user=Depends(get_user)):
         row = cur.fetchone()
     if not row:
         return {}
-    return {"nome": row[0], "endereco": row[1], "telefone": row[2], "pix": row[3]}
+    dados = {"nome": row[0], "endereco": row[1], "telefone": row[2]}
+    if str((user or {}).get("role", "")).upper() == "ADMIN":
+        dados["pix"] = row[3]
+    return dados
 
 
 # ─── DASHBOARD STATS ──────────────────────────────────────────────────────────
@@ -1073,21 +1080,23 @@ async def api_dashboard(user=Depends(get_user)):
         os_aguardando = cur.fetchone()[0]
         cur.execute("SELECT COUNT(*) FROM orcamentos_aguardo WHERE status='EM ANDAMENTO'")
         os_andamento = cur.fetchone()[0]
+        cur.execute("SELECT COUNT(*) FROM orcamentos_aguardo WHERE status='FINALIZADO'")
+        os_finalizadas = cur.fetchone()[0]
+    resposta = {
+        "total_clientes": total_clientes,
+        "os_aguardando": os_aguardando,
+        "os_andamento": os_andamento,
+        "os_finalizadas": os_finalizadas,
+        "versao": APP_VERSION,
+    }
+    if str((user or {}).get("role", "")).upper() == "ADMIN":
         cur.execute(
             "SELECT COALESCE(SUM(CASE WHEN tipo='ENTRADA' THEN valor ELSE -valor END),0) "
             "FROM fluxo_caixa"
         )
         saldo = float(cur.fetchone()[0] or 0)
-        cur.execute("SELECT COUNT(*) FROM orcamentos_aguardo WHERE status='FINALIZADO'")
-        os_finalizadas = cur.fetchone()[0]
-    return {
-        "total_clientes": total_clientes,
-        "os_aguardando": os_aguardando,
-        "os_andamento": os_andamento,
-        "os_finalizadas": os_finalizadas,
-        "saldo": round(saldo, 2),
-        "versao": APP_VERSION,
-    }
+        resposta["saldo"] = round(saldo, 2)
+    return resposta
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1885,7 +1894,11 @@ async def api_listar_clientes(user=Depends(get_user)):
 async def api_get_cliente(cliente_id: int, user=Depends(get_user)):
     with get_db_connection() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT * FROM clientes WHERE id=?", (cliente_id,))
+        cur.execute(
+            "SELECT id,nome,telefone,email,cep,rua,numero,bairro,cidade,estado,data_cadastro "
+            "FROM clientes WHERE id=?",
+            (cliente_id,)
+        )
         row = cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Cliente não encontrado.")
@@ -1980,7 +1993,7 @@ async def api_atualizar_status(orcamento_id: int, body: OrcamentoStatusIn, user=
 async def api_listar_financeiro(
     data_inicio: Optional[str] = None,
     data_fim: Optional[str] = None,
-    user=Depends(get_user)
+    user=Depends(get_admin)
 ):
     with get_db_connection() as conn:
         cur = conn.cursor()
@@ -1994,7 +2007,7 @@ async def api_listar_financeiro(
 
 
 @app.get("/api/financeiro/saldo", tags=["Financeiro"])
-async def api_saldo(user=Depends(get_user)):
+async def api_saldo(user=Depends(get_admin)):
     with get_db_connection() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -2011,7 +2024,7 @@ async def api_saldo(user=Depends(get_user)):
 
 
 @app.post("/api/financeiro", status_code=201, tags=["Financeiro"])
-async def api_lancar(lancamento: LancamentoIn, user=Depends(get_user)):
+async def api_lancar(lancamento: LancamentoIn, user=Depends(get_admin)):
     data = lancamento.data or datetime.now().strftime("%d/%m/%Y")
     with get_db_connection() as conn:
         cur = conn.cursor()
@@ -2060,7 +2073,10 @@ async def api_dados_oficina(user=Depends(get_user)):
         row = cur.fetchone()
     if not row:
         return {}
-    return {"nome": row[0], "endereco": row[1], "telefone": row[2], "pix": row[3]}
+    dados = {"nome": row[0], "endereco": row[1], "telefone": row[2]}
+    if str((user or {}).get("role", "")).upper() == "ADMIN":
+        dados["pix"] = row[3]
+    return dados
 
 
 # ─── DASHBOARD STATS ──────────────────────────────────────────────────────────
@@ -2074,21 +2090,23 @@ async def api_dashboard(user=Depends(get_user)):
         os_aguardando = cur.fetchone()[0]
         cur.execute("SELECT COUNT(*) FROM orcamentos_aguardo WHERE status='EM ANDAMENTO'")
         os_andamento = cur.fetchone()[0]
+        cur.execute("SELECT COUNT(*) FROM orcamentos_aguardo WHERE status='FINALIZADO'")
+        os_finalizadas = cur.fetchone()[0]
+    resposta = {
+        "total_clientes": total_clientes,
+        "os_aguardando": os_aguardando,
+        "os_andamento": os_andamento,
+        "os_finalizadas": os_finalizadas,
+        "versao": APP_VERSION,
+    }
+    if str((user or {}).get("role", "")).upper() == "ADMIN":
         cur.execute(
             "SELECT COALESCE(SUM(CASE WHEN tipo='ENTRADA' THEN valor ELSE -valor END),0) "
             "FROM fluxo_caixa"
         )
         saldo = float(cur.fetchone()[0] or 0)
-        cur.execute("SELECT COUNT(*) FROM orcamentos_aguardo WHERE status='FINALIZADO'")
-        os_finalizadas = cur.fetchone()[0]
-    return {
-        "total_clientes": total_clientes,
-        "os_aguardando": os_aguardando,
-        "os_andamento": os_andamento,
-        "os_finalizadas": os_finalizadas,
-        "saldo": round(saldo, 2),
-        "versao": APP_VERSION,
-    }
+        resposta["saldo"] = round(saldo, 2)
+    return resposta
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
