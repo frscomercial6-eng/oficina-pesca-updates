@@ -237,6 +237,15 @@ class FrmGestaoOrcamentos(ctk.CTkToplevel):
                 if str(status_final).upper() == "FINALIZADO":
                     from core.os_repository import garantir_colunas_orcamentos_aguardo
                     garantir_colunas_orcamentos_aguardo()
+                    # Pergunta se deseja preparar mensagem de retirada
+                    quer_mensagem = messagebox.askyesno(
+                        t("msg_titulo_mensagem_retirada", default="Mensagem de retirada"),
+                        t("msg_pergunta_preparar_retirada", default="Deseja preparar a mensagem de retirada para o cliente?"),
+                        parent=dialogo,
+                    )
+                    if quer_mensagem:
+                        cliente_nome = str(item[1] or "")
+                        self.mensagem_pronta_retirada(os_id=int(num_os), cliente=cliente_nome)
                     with get_db_connection() as conn:
                         cursor = conn.cursor()
                         data_finalizacao = datetime.now().strftime("%d/%m/%Y")
@@ -296,6 +305,102 @@ class FrmGestaoOrcamentos(ctk.CTkToplevel):
             hover_color="#27ae60",
             command=lambda: aplicar(status_var.get()),
         ).pack(pady=(0, 8))
+
+    def mensagem_pronta_retirada(self, os_id=None, cliente=None):
+        """Prepara e exibe a mensagem pronta de retirada para o cliente."""
+        try:
+            from dados_oficina import obter_dados_oficina
+        except Exception:
+            obter_dados_oficina = None
+
+        dados_oficina_nome = ""
+        if obter_dados_oficina is not None:
+            try:
+                dados = obter_dados_oficina() or {}
+                dados_oficina_nome = str(dados.get("nome_oficina", ""))
+            except Exception:
+                dados_oficina_nome = ""
+
+        data_hora_finalizacao = ""
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT data_finalizacao, manutencao_preventiva FROM orcamentos_aguardo WHERE id = ?",
+                    (int(os_id),),
+                )
+                row = cursor.fetchone()
+                if row:
+                    data_finalizacao = str(row[0] or "")
+                    mp_json = str(row[1] or "{}")
+                    try:
+                        import json
+                        mp = json.loads(mp_json)
+                        if isinstance(mp, dict) and "manutencao" in mp:
+                            data_hora_finalizacao = str(mp["manutencao"].get("data_hora_finalizacao", ""))
+                    except Exception:
+                        pass
+                    if not data_hora_finalizacao and data_finalizacao:
+                        data_hora_finalizacao = data_finalizacao
+        except Exception:
+            pass
+
+        # Converte data ISO (YYYY-MM-DD HH:MM:SS) para formato brasileiro (DD/MM/YYYY à HH:MM:SS)
+        if data_hora_finalizacao:
+            try:
+                from datetime import datetime
+                dt = datetime.strptime(data_hora_finalizacao, "%Y-%m-%d %H:%M:%S")
+                data_hora_finalizacao = dt.strftime("%d/%m/%Y às %H:%M:%S")
+            except Exception:
+                try:
+                    from datetime import datetime
+                    dt = datetime.strptime(data_hora_finalizacao, "%d/%m/%Y")
+                    data_hora_finalizacao = dt.strftime("%d/%m/%Y às 00:00:00")
+                except Exception:
+                    pass
+
+        nome_cliente = str(cliente or "—")
+        texto = (
+            f"Olá, pescador, {nome_cliente}!\n\n"
+            f"Sua Ordem de Serviço nº {int(os_id)} foi finalizada.\n"
+        )
+        if data_hora_finalizacao:
+            texto += f"finalizada no dia {data_hora_finalizacao}\n"
+        texto += (
+            "\nSeu equipamento está pronto e aguardando sua retirada.\n\n"
+            f"{dados_oficina_nome}"
+        )
+
+        dialogo = ctk.CTkToplevel(self)
+        dialogo.title(t("ui_mensagem_retirada_titulo", default="Mensagem de Retirada"))
+        dialogo.geometry("500x400")
+        dialogo.resizable(False, False)
+        dialogo.configure(fg_color="#161b22")
+        dialogo.grab_set()
+        dialogo.focus_force()
+        dialogo.lift()
+
+        ctk.CTkLabel(
+            dialogo,
+            text=t("ui_mensagem_retirada_label", default="Revise a mensagem abaixo:"),
+            font=("Arial", 12, "bold"),
+            text_color="#ecf0f1",
+        ).pack(pady=(15, 5), padx=20)
+
+        texto_widget = ctk.CTkTextbox(dialogo, width=450, height=250)
+        texto_widget.pack(padx=20, pady=(0, 10), fill="both", expand=True)
+        texto_widget.insert("0.0", texto)
+
+        ctk.CTkButton(
+            dialogo,
+            text=t("btn_fechar", default="Fechar"),
+            fg_color="#c0392b",
+            hover_color="#e74c3c",
+            command=dialogo.destroy,
+            width=120,
+        ).pack(pady=(0, 15))
+
+        dialogo.wait_window()
 
     def buscar_os(self):
         termo_bruto = self.ent_busca.get().strip()
@@ -525,7 +630,7 @@ class FrmGestaoOrcamentos(ctk.CTkToplevel):
             janela = tela_os.FrmOS(self.master, id_orc=num_os)
             janela.focus_force()
             if status_atual == "APROVADO":
-                janela.gerar_documento_pdf("ORDEM DE SERVIÇO")
+                janela.gerar_documento_pdf("ORDEM DE SERVIÇO", dados_os=self.dados_os)
             else:
                 messagebox.showinfo(
                     "Aprovação",

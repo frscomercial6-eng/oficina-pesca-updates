@@ -1120,6 +1120,8 @@ def obter_modo_operacao() -> str:
 
 def _restaurar_banco_por_backup_se_necessario() -> tuple[bool, str]:
     """Restaura oficina.db automaticamente do backup mais recente quando ausente."""
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return False, "Restauração de backup desativada no modo de auditoria visual."
     try:
         if os.path.exists(CAMINHO_BANCO) and os.path.getsize(CAMINHO_BANCO) > 0:
             return False, "Banco local jÃ¡ existe; restauraÃ§Ã£o automÃ¡tica nÃ£o necessÃ¡ria."
@@ -1254,6 +1256,8 @@ def _obter_config_envio_logs() -> tuple[bool, str, str, int]:
 
 def enviar_log_automatico_quinzenal() -> tuple[bool, str]:
     """Envia o log principal ao suporte quando completar o intervalo configurado."""
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return False, "Envio de logs desativado no modo de auditoria visual."
     log = get_logger("suporte")
     habilitado, url, token, intervalo = _obter_config_envio_logs()
     if not habilitado:
@@ -1464,6 +1468,8 @@ def _normalizar_sha256_atualizacao(valor: str) -> str:
 
 def obter_info_nova_versao() -> dict:
     """Obtém dados da versão remota (GitHub Releases/Tags + fallback manifesto)."""
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return {"erro": "Consulta de atualização desativada no modo de auditoria visual."}
     # Limpeza agressiva da URL para evitar caracteres de controle e prefixos indesejados.
     url_raw = str(URL_CHECK_VERSAO or "").strip()
     match = re.search(r'https?://[^\s]+', url_raw)
@@ -1958,6 +1964,8 @@ def validar_licenca_remota(url_licencas: str, chave_licenca: str) -> tuple[bool,
       }
     }
     """
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return False, "Validação remota desativada no modo de auditoria visual.", ""
     url = str(url_licencas or "").strip()
     chave = str(chave_licenca or "").strip()
     if not url or not chave:
@@ -2046,6 +2054,8 @@ def _token_google_drive_usuario_path() -> str:
 
 
 def _token_google_drive_usuario_paths() -> list[str]:
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return []
     pasta_oauth = _diretorio_oauth_usuario()
     candidatos = [
         _token_google_drive_usuario_path(),
@@ -2080,6 +2090,8 @@ def _salvar_token_google_drive_usuario(creds) -> None:
 
 
 def _client_secret_google_path() -> str:
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return ""
     caminho_env = str(os.environ.get("OFP_GOOGLE_OAUTH_CLIENT_SECRET", "") or "").strip()
     if caminho_env and os.path.exists(caminho_env):
         return os.path.abspath(caminho_env)
@@ -2235,6 +2247,14 @@ def conectar_google_drive_usuario(login_hint: str = "", timeout: int | None = No
         about = service.about().get(fields="user(emailAddress,displayName)").execute()
         user = about.get("user", {}) if isinstance(about, dict) else {}
         email = str(user.get("emailAddress") or "").strip().lower()
+        try:
+            salvar_email_backup_nuvem(email)
+        except Exception:
+            pass
+        try:
+            agendar_sincronizacao_email_oficina_central()
+        except Exception:
+            pass
         return True, "Conexão OAuth2 com Google Drive concluída.", email
     except Exception as e:
         # Tenta extrair o código de status HTTP ou erro interno do Google
@@ -4851,6 +4871,9 @@ def ativar_licenca(chave: str):
 
 EMAIL_LICENCA_PERMANENTE = "frscomercial6@gmail.com"
 
+_CENTRAL_EMAIL_SINCRONIZADO = "central_email_sincronizado"
+_CENTRAL_EMAIL_PENDENTE = "central_email_pendente"
+
 
 def _email_pertence_licenca_permanente(email: str = "") -> bool:
     """E-mail institucional com licença permanente — nunca bloqueado (desktop/APK)."""
@@ -5015,8 +5038,184 @@ def obter_status_licenca():
     return True, "Token de acesso válido.", uid, validade
 
 
+def obter_configuracao_central_desktop() -> dict:
+    """Lê a configuração central do desktop a partir de central_identity.json."""
+    import json as _json
+
+    caminho = os.path.join(DIRETORIO_DADOS, "central_identity.json")
+    try:
+        with open(caminho, "r", encoding="utf-8") as f:
+            dados = _json.load(f)
+        return {
+            "base_url": str(dados.get("base_url", "") or "").strip(),
+            "installation_public_id": str(dados.get("installation_public_id", "") or "").strip(),
+            "installation_credential": str(dados.get("installation_credential", "") or "").strip(),
+            "device_fingerprint": str(dados.get("device_fingerprint", "") or "").strip(),
+            "session_version": int(dados.get("session_version", 1) or 1),
+        }
+    except Exception:
+        return {
+            "base_url": "",
+            "installation_public_id": "",
+            "installation_credential": "",
+            "device_fingerprint": "",
+            "session_version": 1,
+        }
+
+
+def salvar_configuracao_central_desktop(
+    base_url: str,
+    identificador_publico: str,
+    credencial_instalacao: str,
+    session_version: int = 1,
+) -> tuple[bool, str]:
+    """Salva a configuração central do desktop (apenas URLs https válidas)."""
+    import json as _json
+
+    base_url = str(base_url or "").strip()
+    if not base_url:
+        return False, "URL da Central não informada."
+    if not base_url.startswith("https://"):
+        return False, "A URL da Central deve usar HTTPS."
+    if "localhost" in base_url or "127.0.0.1" in base_url:
+        return False, "URL de localhost não é permitida para a Central."
+
+    identificador_publico = str(identificador_publico or "").strip()
+    credencial_instalacao = str(credencial_instalacao or "").strip()
+    if not identificador_publico or not credencial_instalacao:
+        return False, "Identificador público e credencial são obrigatórios."
+
+    cfg_path = os.path.join(DIRETORIO_ATUAL, "config.cfg")
+    cfg = _ler_cfg()
+    if not cfg.has_section("central"):
+        cfg.add_section("central")
+    cfg.set("central", "base_url", base_url)
+    cfg.set("central", "identificador_publico", identificador_publico)
+    cfg.set("central", "credencial_instalacao", credencial_instalacao)
+    cfg.set("central", "session_version", str(int(session_version or 1)))
+
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        cfg.write(f)
+
+    caminho_identity = os.path.join(DIRETORIO_DADOS, "central_identity.json")
+    identidade = {
+        "base_url": base_url,
+        "installation_public_id": identificador_publico,
+        "installation_credential": credencial_instalacao,
+        "device_fingerprint": obter_chave_instalacao(),
+        "session_version": int(session_version or 1),
+    }
+    with open(caminho_identity, "w", encoding="utf-8") as f:
+        _json.dump(identidade, f, ensure_ascii=False, indent=2)
+
+    return True, "Configuração central salva com sucesso."
+
+
+def sincronizar_email_oficina_central(central_client=None) -> dict:
+    """Sincroniza o e-mail da oficina com a Central API.
+
+    Fluxo:
+    1. Obtém o e-mail de backup da nuvem.
+    2. Se não houver e-mail, retorna pendente com EMAIL_NAO_CADASTRADO.
+    3. Verifica a licença local. Se inativa, retorna LICENCA_LOCAL_INATIVA.
+    4. Verifica idempotência via banco local. Se já sincronizado, retorna JA_SINCRONIZADO.
+    5. Chama central_client.synchronize_office_email(email).
+    6. Em caso de falha, armazena como pendente e retorna CENTRAL_INDISPONIVEL.
+    7. Em caso de sucesso, marca como sincronizado e retorna SINCRONIZADO.
+    """
+    email = str(obter_email_backup_nuvem() or "").strip().lower()
+    if not email:
+        return {"ok": False, "pendente": True, "motivo": "EMAIL_NAO_CADASTRADO"}
+
+    try:
+        licenca_ativa, _msg_licenca, _cliente, _validade = obter_status_licenca()
+    except Exception:
+        licenca_ativa = False
+
+    if not licenca_ativa:
+        return {"ok": False, "pendente": True, "motivo": "LICENCA_LOCAL_INATIVA"}
+
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT valor FROM configuracoes WHERE chave = ?",
+                (_CENTRAL_EMAIL_SINCRONIZADO,),
+            )
+            row = cursor.fetchone()
+            if row and str(row[0] or "").strip().lower() == email:
+                return {"ok": True, "pendente": False, "motivo": "JA_SINCRONIZADO"}
+    except Exception:
+        pass
+
+    if central_client is None:
+        return {"ok": False, "pendente": True, "motivo": "CENTRAL_CLIENT_NAO_CONFIGURADO"}
+
+    try:
+        central_client.synchronize_office_email(email)
+    except Exception:
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                    (_CENTRAL_EMAIL_PENDENTE, email),
+                )
+                conn.commit()
+        except Exception:
+            pass
+        return {"ok": False, "pendente": True, "motivo": "CENTRAL_INDISPONIVEL"}
+
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                (_CENTRAL_EMAIL_SINCRONIZADO, email),
+            )
+            cursor.execute(
+                "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                (_CENTRAL_EMAIL_PENDENTE, ""),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+    return {"ok": True, "pendente": False, "motivo": "SINCRONIZADO"}
+
+
+def agendar_sincronizacao_email_oficina_central() -> dict:
+    """Agenda/dispara a sincronização de e-mail da oficina com a Central."""
+    try:
+        from core.central.client import CentralClient
+
+        cfg = obter_configuracao_central_desktop()
+        client = CentralClient(
+            base_url=cfg.get("base_url", ""),
+            token=cfg.get("installation_credential", ""),
+        )
+        return sincronizar_email_oficina_central(central_client=client)
+    except Exception:
+        return {"ok": False, "pendente": True, "motivo": "CENTRAL_NAO_CONFIGURADA"}
+
+
 def obter_status_acesso_centralizado() -> dict:
     """Avalia acesso final: licença ativa OU trial válido (15 dias)."""
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return {
+            "ativa": True,
+            "bloqueada": False,
+            "licenca_ativa": False,
+            "trial_ativo": False,
+            "mensagem": "Modo de auditoria visual",
+            "cliente": "DADOS FICTÍCIOS",
+            "validade": "LOCAL",
+            "tipo": "AUDITORIA VISUAL",
+            "dias_trial_restantes": 0,
+            "data_limite_trial": "",
+            "validacao_remota_ok": False,
+            "validacao_remota_msg": "Validação remota desativada.",
+        }
     licenca_ativa, msg_licenca, cliente_licenca, validade_licenca = obter_status_licenca()
     trial_ativo = False
     dias_trial_restantes = 0
@@ -5206,6 +5405,8 @@ def obter_status_trial():
 
 
 def sincronizar_licenca_com_supabase(email_nuvem, tipo_licenca):
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return False, "Supabase desativado no modo de auditoria visual."
     url = os.environ.get("SUPABASE_URL", "")
     key = os.environ.get("SUPABASE_KEY", "")
 

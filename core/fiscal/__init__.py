@@ -1,0 +1,1 @@
+"""Infraestrutura fiscal do FRS."""
