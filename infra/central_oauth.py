@@ -108,7 +108,25 @@ def _ambiente_provider(provider: str) -> str:
     }.get(provider, "")
     if not env_key:
         return "sandbox"
-    ambiente = str(os.getenv(env_key, "sandbox")).strip().lower()
+    ambiente_raw = os.getenv(env_key)
+    if ambiente_raw is None:
+        # Desktop: mesma fonte da camada de API (config.cfg [logistica]).
+        try:
+            import config as _config
+
+            chave_cfg = {
+                "melhor_envio": "melhor_envio_ambiente",
+                "superfrete": "superfrete_ambiente",
+            }.get(provider, "")
+            if chave_cfg:
+                ambiente_cfg = str(
+                    _config._ler_cfg().get("logistica", chave_cfg, fallback="") or ""
+                ).strip()
+                if ambiente_cfg:
+                    ambiente_raw = ambiente_cfg
+        except Exception:
+            pass
+    ambiente = str(ambiente_raw or "sandbox").strip().lower()
     if ambiente in {"prod", "production", "producao", "produção"}:
         return "producao"
     if ambiente in {"sandbox", "homolog", "homologacao", "homologação"}:
@@ -251,8 +269,11 @@ class GerenciadorOAuth:
             "client_id": client_id,
             "redirect_uri": self._url_redirect(provider),
             "state": state,
-            "response_type": "code",
         }
+        # SuperFrete (doc oficial): apenas client_id, redirect_uri e state.
+        # response_type=code é o padrão dos demais provedores (Melhor Envio).
+        if provider != "superfrete":
+            params["response_type"] = "code"
         escopos = self._escopos_provedor(provider)
         if escopos:
             params["scope"] = escopos
