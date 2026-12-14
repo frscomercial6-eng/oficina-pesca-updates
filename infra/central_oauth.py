@@ -324,6 +324,15 @@ class GerenciadorOAuth:
                 body = str(getattr(resp, "text", "") or "")[:240]
             except Exception:
                 body = ""
+            # Log seguro em stdout (Render captura) — sem segredos/códigos.
+            try:
+                print(
+                    f"OAUTH_TOKEN_EXCHANGE_FAILED provider={provider} ambiente={ambiente} "
+                    f"status={status_code} body={body!r}",
+                    flush=True,
+                )
+            except Exception:
+                pass
             erro = OAuthProviderError(
                 f"Falha ao trocar codigo por token no ambiente {ambiente}."
             )
