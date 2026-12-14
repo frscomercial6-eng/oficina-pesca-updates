@@ -646,6 +646,40 @@ def listar_conexoes_oauth(
     return {"oficina_id": oficina_da_identidade, "conexoes": seguras}
 
 
+@router.get("/oauth/{provider}/token")
+def obter_token_oauth(
+    provider: str,
+    token: str = Depends(_bearer_token),
+) -> dict[str, Any]:
+    """Access token válido da oficina do bearer (OAuth; renovado se preciso).
+
+    Para Melhor Envio, ``obter_token_acesso`` renova via refresh_token;
+    sem refresh válido retorna 404 e o desktop deve pedir nova autorização.
+    SuperFrete não expira e não usa refresh.
+    """
+    try:
+        identity = _auth().require_installation(token)
+    except Exception as exc:
+        raise _map_error(exc) from exc
+    if provider not in PROVIDERS_VALIDOS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Provedor nao suportado.")
+    oficina_da_identidade = str(identity.oficina_id or "").strip()
+    try:
+        access_token = GerenciadorOAuth().obter_token_acesso(
+            oficina_da_identidade, provider
+        )
+    except OAuthError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Nao foi possível obter o token de acesso.",
+        ) from exc
+    if not access_token:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Nao conectado.")
+    return {"provider": provider, "access_token": access_token}
+
+
 @router.get("/oauth/{provider}/callback")
 def callback_oauth(
     provider: str,
