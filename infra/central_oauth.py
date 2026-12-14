@@ -317,22 +317,19 @@ class GerenciadorOAuth:
             resposta = httpx.post(token_url, data=dados, timeout=30.0)
             resposta.raise_for_status()
         except Exception as exc:
-            # Log mascarado para diagnóstico (sem segredos/códigos).
+            resp = getattr(exc, "response", None)
+            status_code = getattr(resp, "status_code", None)
+            body = ""
             try:
-                import logging as _logging
-
-                _logging.getLogger("frs.central.oauth").warning(
-                    "oauth_token_exchange_failed provider=%s ambiente=%s status=%s body=%s",
-                    provider,
-                    ambiente,
-                    getattr(getattr(exc, "response", None), "status_code", None),
-                    str(getattr(getattr(exc, "response", None), "text", ""))[:300],
-                )
+                body = str(getattr(resp, "text", "") or "")[:240]
             except Exception:
-                pass
-            raise OAuthProviderError(
+                body = ""
+            erro = OAuthProviderError(
                 f"Falha ao trocar codigo por token no ambiente {ambiente}."
-            ) from exc
+            )
+            erro.status_code = status_code
+            erro.body = body
+            raise erro from exc
 
         payload = resposta.json()
         access_token = str(payload.get("access_token") or "")

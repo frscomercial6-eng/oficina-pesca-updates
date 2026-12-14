@@ -717,7 +717,7 @@ def callback_oauth(
     except OAuthProviderError as exc:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
-            "Provedor OAuth indisponível.",
+            f"Provedor OAuth indisponível: status={getattr(exc, 'status_code', None)} body={getattr(exc, 'body', '')}",
         ) from exc
     except OAuthError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
