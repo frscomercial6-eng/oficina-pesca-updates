@@ -311,10 +311,11 @@ class GerenciadorOAuth:
             "redirect_uri": self._url_redirect(provider),
             "client_id": client_id,
             "client_secret": client_secret,
-            "state": state,
         }
+        # Melhor Envio exige User-Agent e NÃO envia state na troca de token.
+        headers = {"User-Agent": "OficinaDePesca/1.0.68 (https://oficina-pesca-updates2-4.onrender.com)"}
         try:
-            resposta = httpx.post(token_url, data=dados, timeout=30.0)
+            resposta = httpx.post(token_url, data=dados, headers=headers, timeout=30.0)
             resposta.raise_for_status()
         except Exception as exc:
             resp = getattr(exc, "response", None)
@@ -493,8 +494,9 @@ class GerenciadorOAuth:
             "client_id": _client_credentials(provider, ambiente)[0],
             "client_secret": client_secret,
         }
+        headers = {"User-Agent": "OficinaDePesca/1.0.68 (https://oficina-pesca-updates2-4.onrender.com)"}
         try:
-            resposta = httpx.post(token_url, data=dados, timeout=30.0)
+            resposta = httpx.post(token_url, data=dados, headers=headers, timeout=30.0)
             if resposta.status_code >= 400:
                 return None
             payload = resposta.json()
