@@ -108,7 +108,25 @@ def _ambiente_provider(provider: str) -> str:
     }.get(provider, "")
     if not env_key:
         return "sandbox"
-    ambiente = str(os.getenv(env_key, "sandbox")).strip().lower()
+    ambiente_raw = os.getenv(env_key)
+    if ambiente_raw is None:
+        # Desktop: mesma fonte da camada de API (config.cfg [logistica]).
+        try:
+            import config as _config
+
+            chave_cfg = {
+                "melhor_envio": "melhor_envio_ambiente",
+                "superfrete": "superfrete_ambiente",
+            }.get(provider, "")
+            if chave_cfg:
+                ambiente_cfg = str(
+                    _config._ler_cfg().get("logistica", chave_cfg, fallback="") or ""
+                ).strip()
+                if ambiente_cfg:
+                    ambiente_raw = ambiente_cfg
+        except Exception:
+            pass
+    ambiente = str(ambiente_raw or "sandbox").strip().lower()
     if ambiente in {"prod", "production", "producao", "produção"}:
         return "producao"
     if ambiente in {"sandbox", "homolog", "homologacao", "homologação"}:
@@ -251,8 +269,11 @@ class GerenciadorOAuth:
             "client_id": client_id,
             "redirect_uri": self._url_redirect(provider),
             "state": state,
-            "response_type": "code",
         }
+        # SuperFrete (doc oficial): apenas client_id, redirect_uri e state.
+        # response_type=code é o padrão dos demais provedores (Melhor Envio).
+        if provider != "superfrete":
+            params["response_type"] = "code"
         escopos = self._escopos_provedor(provider)
         if escopos:
             params["scope"] = escopos
@@ -290,15 +311,35 @@ class GerenciadorOAuth:
             "redirect_uri": self._url_redirect(provider),
             "client_id": client_id,
             "client_secret": client_secret,
-            "state": state,
         }
+        # Melhor Envio exige User-Agent e NÃO envia state na troca de token.
+        headers = {"User-Agent": "OficinaDePesca/1.0.68 (https://oficina-pesca-updates2-4.onrender.com)"}
         try:
-            resposta = httpx.post(token_url, data=dados, timeout=30.0)
+            resposta = httpx.post(token_url, data=dados, headers=headers, timeout=30.0)
             resposta.raise_for_status()
         except Exception as exc:
-            raise OAuthProviderError(
+            resp = getattr(exc, "response", None)
+            status_code = getattr(resp, "status_code", None)
+            body = ""
+            try:
+                body = str(getattr(resp, "text", "") or "")[:240]
+            except Exception:
+                body = ""
+            # Log seguro em stdout (Render captura) — sem segredos/códigos.
+            try:
+                print(
+                    f"OAUTH_TOKEN_EXCHANGE_FAILED provider={provider} ambiente={ambiente} "
+                    f"status={status_code} body={body!r}",
+                    flush=True,
+                )
+            except Exception:
+                pass
+            erro = OAuthProviderError(
                 f"Falha ao trocar codigo por token no ambiente {ambiente}."
-            ) from exc
+            )
+            erro.status_code = status_code
+            erro.body = body
+            raise erro from exc
 
         payload = resposta.json()
         access_token = str(payload.get("access_token") or "")
@@ -453,8 +494,9 @@ class GerenciadorOAuth:
             "client_id": _client_credentials(provider, ambiente)[0],
             "client_secret": client_secret,
         }
+        headers = {"User-Agent": "OficinaDePesca/1.0.68 (https://oficina-pesca-updates2-4.onrender.com)"}
         try:
-            resposta = httpx.post(token_url, data=dados, timeout=30.0)
+            resposta = httpx.post(token_url, data=dados, headers=headers, timeout=30.0)
             if resposta.status_code >= 400:
                 return None
             payload = resposta.json()

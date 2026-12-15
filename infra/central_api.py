@@ -571,14 +571,15 @@ class OAuthAutorizarOut(BaseModel):
 @router.get("/oauth/{provider}/autorizar", response_model=OAuthAutorizarOut)
 def autorizar_oauth(
     provider: str,
-    oficina_id: str,
+    oficina_id: str = "",
     token: str = Depends(_bearer_token),
 ) -> OAuthAutorizarOut:
     try:
         identity = _auth().require_installation(token)
     except Exception as exc:
         raise _map_error(exc) from exc
-    if str(identity.oficina_id) != oficina_id:
+    oficina_da_identidade = str(identity.oficina_id or "").strip()
+    if oficina_id and str(oficina_id) != oficina_da_identidade:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
             "Oficina do token nao confere com a solicitada.",
@@ -586,7 +587,7 @@ def autorizar_oauth(
     if provider not in PROVIDERS_VALIDOS:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Provedor nao suportado.")
     try:
-        url = GerenciadorOAuth().gerar_url_autorizacao(oficina_id, provider)
+        url = GerenciadorOAuth().gerar_url_autorizacao(oficina_da_identidade, provider)
     except OAuthConfigurationError as exc:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -607,8 +608,76 @@ def autorizar_oauth(
     return OAuthAutorizarOut(
         authorization_url=url,
         provider=provider,
-        oficina_id=oficina_id,
+        oficina_id=oficina_da_identidade,
     )
+
+
+@router.get("/oauth/conexoes")
+def listar_conexoes_oauth(
+    token: str = Depends(_bearer_token),
+) -> dict[str, Any]:
+    """Conexoes OAuth da oficina do bearer (sem tokens ou credenciais)."""
+    try:
+        identity = _auth().require_installation(token)
+    except Exception as exc:
+        raise _map_error(exc) from exc
+    oficina_da_identidade = str(identity.oficina_id or "").strip()
+    try:
+        linhas = GerenciadorOAuth().listar_conexoes(oficina_da_identidade) or []
+    except Exception as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Nao foi possível listar as conexoes OAuth.",
+        ) from exc
+    seguras = []
+    for linha in linhas:
+        if not isinstance(linha, dict):
+            continue
+        seguras.append(
+            {
+                "provider": str(linha.get("provider") or ""),
+                "ambiente": str(linha.get("ambiente") or ""),
+                "status": str(linha.get("status") or ""),
+                "expires_at": linha.get("expires_at"),
+                "sem_expiracao": bool(linha.get("sem_expiracao")),
+                "updated_at": linha.get("updated_at"),
+            }
+        )
+    return {"oficina_id": oficina_da_identidade, "conexoes": seguras}
+
+
+@router.get("/oauth/{provider}/token")
+def obter_token_oauth(
+    provider: str,
+    token: str = Depends(_bearer_token),
+) -> dict[str, Any]:
+    """Access token válido da oficina do bearer (OAuth; renovado se preciso).
+
+    Para Melhor Envio, ``obter_token_acesso`` renova via refresh_token;
+    sem refresh válido retorna 404 e o desktop deve pedir nova autorização.
+    SuperFrete não expira e não usa refresh.
+    """
+    try:
+        identity = _auth().require_installation(token)
+    except Exception as exc:
+        raise _map_error(exc) from exc
+    if provider not in PROVIDERS_VALIDOS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Provedor nao suportado.")
+    oficina_da_identidade = str(identity.oficina_id or "").strip()
+    try:
+        access_token = GerenciadorOAuth().obter_token_acesso(
+            oficina_da_identidade, provider
+        )
+    except OAuthError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Nao foi possível obter o token de acesso.",
+        ) from exc
+    if not access_token:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Nao conectado.")
+    return {"provider": provider, "access_token": access_token}
 
 
 @router.get("/oauth/{provider}/callback")
@@ -648,7 +717,7 @@ def callback_oauth(
     except OAuthProviderError as exc:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
-            "Provedor OAuth indisponível.",
+            f"Provedor OAuth indisponível: status={getattr(exc, 'status_code', None)} body={getattr(exc, 'body', '')}",
         ) from exc
     except OAuthError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
@@ -667,6 +736,38 @@ def callback_oauth(
     }
 
 
+def _revogar_oauth_pela_identidade(provider: str, oficina_id: str) -> dict[str, Any]:
+    if provider not in PROVIDERS_VALIDOS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Provedor nao suportado.")
+    try:
+        revogado = GerenciadorOAuth().revogar_tokens(oficina_id, provider)
+    except Exception as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Nao foi possível revogar os tokens OAuth.",
+        ) from exc
+    return {
+        "status": "revogado" if revogado else "nao_encontrado",
+        "provider": provider,
+        "oficina_id": oficina_id,
+    }
+
+
+@router.delete("/oauth/{provider}")
+def revogar_oauth_da_identidade(
+    provider: str,
+    token: str = Depends(_bearer_token),
+) -> dict[str, Any]:
+    """Revoga a conexao do provedor para a oficina do bearer autenticado."""
+    try:
+        identity = _auth().require_installation(token)
+    except Exception as exc:
+        raise _map_error(exc) from exc
+    return _revogar_oauth_pela_identidade(
+        provider, str(identity.oficina_id or "").strip()
+    )
+
+
 @router.delete("/oauth/{provider}/{oficina_id}")
 def revogar_oauth(
     provider: str,
@@ -682,16 +783,7 @@ def revogar_oauth(
             status.HTTP_403_FORBIDDEN,
             "Oficina do token nao confere com a solicitada.",
         )
-    if provider not in PROVIDERS_VALIDOS:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Provedor nao suportado.")
-    try:
-        revogado = GerenciadorOAuth().revogar_tokens(oficina_id, provider)
-    except Exception as exc:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "Nao foi possível revogar os tokens OAuth.",
-        ) from exc
-    return {"status": "revogado" if revogado else "nao_encontrado", "provider": provider, "oficina_id": oficina_id}
+    return _revogar_oauth_pela_identidade(provider, oficina_id)
 
 
 @router.post("/webhooks/logistica")
