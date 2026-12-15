@@ -9,6 +9,7 @@ SuperFrete nao utiliza refresh_token e seus tokens nao expiram.
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import secrets
 from dataclasses import dataclass
@@ -21,6 +22,13 @@ from cryptography.fernet import Fernet, InvalidToken
 from infra.supabase_client import get_supabase_admin_client_cached
 
 PROVIDERS_VALIDOS = ("melhor_envio", "superfrete")
+
+
+def _hash_state(valor: str | None) -> str:
+    """Retorna SHA-256 do estado para rastreamento sem expor o valor."""
+    if not valor:
+        return "vazio"
+    return hashlib.sha256(str(valor).encode("utf-8")).hexdigest()[:16]
 
 _MELHOR_ENVIO_SCOPES = (
     "shipping-calculate",
@@ -194,11 +202,22 @@ class GerenciadorOAuth:
 
     def _gerar_state(self, oficina_id: str, provider: str) -> str:
         """Gera nonce criptograficamente aleatorio (256 bits de entropia)."""
-        return secrets.token_urlsafe(32)
+        estado = secrets.token_urlsafe(32)
+        print(
+            f"OAUTH_STATE_GENERATED oficina_id={oficina_id} provider={provider} "
+            f"state_sha256={_hash_state(estado)}",
+            flush=True,
+        )
+        return estado
 
     def _salvar_state(
         self, state: str, oficina_id: str, provider: str, ambiente: str
     ) -> None:
+        print(
+            f"OAUTH_STATE_SAVED oficina_id={oficina_id} provider={provider} "
+            f"ambiente={ambiente} state_sha256={_hash_state(state)}",
+            flush=True,
+        )
         client = self._client()
         agora = datetime.now(timezone.utc).isoformat()
         expiracao = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
@@ -222,7 +241,12 @@ class GerenciadorOAuth:
     def _validar_e_consumir_state(
         self, state: str, provider: str, ambiente: str
     ) -> tuple[str, str, str]:
-        """Reclama atomicamente um state valido e impede repeticao."""
+        """Reclama atomicamente um estado valido e impede repeticao."""
+        print(
+            f"OAUTH_CALLBACK_STATE_RECEIVED provider={provider} ambiente={ambiente} "
+            f"state_sha256={_hash_state(state)}",
+            flush=True,
+        )
         client = self._client()
         agora = datetime.now(timezone.utc).isoformat()
         resposta = (
@@ -238,10 +262,20 @@ class GerenciadorOAuth:
         )
         rows = list(getattr(resposta, "data", None) or [])
         if not rows:
-            raise OAuthError("State invalido, expirado ou ja utilizado.")
+            print(
+                f"OAUTH_CALLBACK_STATE_MISMATCH provider={provider} ambiente={ambiente} "
+                f"state_sha256={_hash_state(state)} motivo=nao_encontrado_ou_expirado",
+                flush=True,
+            )
+            raise OAuthError("Estado invalido, expirado ou ja utilizado.")
         row = rows[0]
         if row.get("usado") is not True:
-            raise OAuthError("State nao foi consumido.")
+            raise OAuthError("Estado nao foi consumido.")
+        print(
+            f"OAUTH_CALLBACK_STATE_CONSUMED provider={provider} ambiente={ambiente} "
+            f"oficina_id={row['oficina_id']} state_sha256={_hash_state(state)}",
+            flush=True,
+        )
         return (
             str(row["oficina_id"]),
             str(row["provider"]),
@@ -269,12 +303,12 @@ class GerenciadorOAuth:
             raise OAuthConfigurationError(
                 f"URL de autorizacao do {provider} nao configurada para {ambiente}."
             )
-        state = self._gerar_state(oficina_id, provider)
-        self._salvar_state(state, oficina_id, provider, ambiente)
+        estado = self._gerar_state(oficina_id, provider)
+        self._salvar_state(estado, oficina_id, provider, ambiente)
         params = {
             "client_id": client_id,
             "redirect_uri": self._url_redirect(provider),
-            "state": state,
+            "state": estado,
         }
         # SuperFrete (doc oficial): apenas client_id, redirect_uri e state.
         # response_type=code é o padrão dos demais provedores (Melhor Envio).
@@ -283,7 +317,13 @@ class GerenciadorOAuth:
         escopos = self._escopos_provedor(provider)
         if escopos:
             params["scope"] = escopos
-        return f"{authorize_url}?{urlencode(params)}"
+        url = f"{authorize_url}?{urlencode(params)}"
+        print(
+            f"OAUTH_URL_BUILD oficina_id={oficina_id} provider={provider} "
+            f"ambiente={ambiente} state_sha256={_hash_state(estado)} url_sha256={_hash_state(url)}",
+            flush=True,
+        )
+        return url
 
     def trocar_codigo_por_token(
         self, provider: str, codigo: str, state: str
