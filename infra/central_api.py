@@ -722,6 +722,9 @@ def callback_oauth(
     except OAuthError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     except Exception as exc:
+        import traceback
+        print(f"OAUTH_CALLBACK_EXCEPTION provider={provider} exc_type={type(exc).__name__}", flush=True)
+        traceback.print_exc()
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Falha ao processar callback OAuth.",
