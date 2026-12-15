@@ -79,11 +79,17 @@ def _obter_chave_criptografia() -> bytes:
             "Defina a variavel antes de usar o gerenciador OAuth."
         )
     try:
-        return base64.urlsafe_b64decode(chave_env)
+        decodido = base64.urlsafe_b64decode(chave_env)
     except Exception as exc:
         raise OAuthConfigurationError(
             "OFP_CENTRAL_OAUTH_ENCRYPTION_KEY invalida (deve ser base64 de 32 bytes)."
         ) from exc
+    # Fernet consome a chave como representacao base64 url-safe de 32 bytes.
+    # Se o decode produz 32 bytes, a variavel ja esta no formato correto.
+    if len(decodido) == 32:
+        return chave_env.encode()
+    # Chave duplamente codificada: retorna a primeira camada decodificada.
+    return decodido
 
 
 def _fernet() -> Fernet:
