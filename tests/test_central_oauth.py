@@ -573,6 +573,125 @@ class TestChaveCriptografiaObrigatoria:
         with pytest.raises(OAuthError):
             _obter_chave_criptografia()
 
+    def test_chave_base64_valida_32_bytes(self, monkeypatch):
+        chave = Fernet.generate_key()
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", chave.decode("ascii"))
+        resultado = _obter_chave_criptografia()
+        assert resultado == chave
+
+    def test_chave_base64_sem_padding(self, monkeypatch):
+        chave = Fernet.generate_key()
+        sem_padding = chave.decode("ascii").rstrip("=")
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", sem_padding)
+        resultado = _obter_chave_criptografia()
+        assert resultado == chave
+
+    def test_chave_hex_32_bytes(self, monkeypatch):
+        chave_bruta = Fernet.generate_key()
+        decodido = base64.urlsafe_b64decode(chave_bruta)
+        hex_chave = decodido.hex()
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", hex_chave)
+        resultado = _obter_chave_criptografia()
+        assert resultado == chave_bruta
+
+    def test_chave_base64_duplamente_codificado(self, monkeypatch):
+        import os
+        chave_bruta = os.urandom(32)
+        primeira_camada = base64.urlsafe_b64encode(chave_bruta).decode("ascii")
+        duplo = base64.urlsafe_b64encode(primeira_camada.encode("ascii")).decode("ascii")
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", duplo)
+        resultado = _obter_chave_criptografia()
+        assert resultado == primeira_camada.encode("ascii")
+
+    def test_criptografar_descriptografar_com_chave_hex(self, monkeypatch):
+        chave_bruta = Fernet.generate_key()
+        decodido = base64.urlsafe_b64decode(chave_bruta)
+        hex_chave = decodido.hex()
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", hex_chave)
+        original = "token-teste-hex"
+        criptografado = _criptografar(original)
+        assert _descriptografar(criptografado) == original
+
+    def test_criptografar_descriptografar_com_chave_base64_sem_padding(self, monkeypatch):
+        chave = Fernet.generate_key()
+        sem_padding = chave.decode("ascii").rstrip("=")
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", sem_padding)
+        original = "token-teste-sem-padding"
+        criptografado = _criptografar(original)
+        assert _descriptografar(criptografado) == original
+
+    def test_chave_com_caracteres_invalidos_nao_urlsafe(self, monkeypatch):
+        """Caracteres fora do alfabeto URL-safe (ex: +, /) devem ser rejeitados."""
+        chave = Fernet.generate_key()
+        valida = chave.decode("ascii").rstrip("=")
+        invalida = valida[:10] + "+" + valida[11:]
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", invalida)
+        with pytest.raises(OAuthError):
+            _obter_chave_criptografia()
+
+    def test_chave_com_caracteres_invalidos_espaco(self, monkeypatch):
+        """Espacos na chave devem ser rejeitados pela validacao estrita."""
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", "abc def ghi jkl")
+        with pytest.raises(OAuthError):
+            _obter_chave_criptografia()
+
+    def test_chave_com_padding_incorreto(self, monkeypatch):
+        """Padding incorreto (muitos '=') deve ser rejeitado."""
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", "aW7HefG5uy-_UIdngQJNfcAxCCKhzv1J83Sr-qA8IsU====")
+        with pytest.raises(OAuthError):
+            _obter_chave_criptografia()
+
+    def test_chave_base64_tamanho_errado_rejeitado(self, monkeypatch):
+        """Base64 valido mas que nao decodifica para 32 bytes deve ser rejeitado."""
+        import os
+        dados_16_bytes = os.urandom(16)
+        chave16 = base64.urlsafe_b64encode(dados_16_bytes).decode("ascii").rstrip("=")
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", chave16)
+        with pytest.raises(OAuthError):
+            _obter_chave_criptografia()
+
+    def test_chave_hex_tamanho_errado_rejeitado(self, monkeypatch):
+        """Hex com menos de 64 caracteres deve ser rejeitado."""
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", "deadbeef" * 5)
+        with pytest.raises(OAuthError):
+            _obter_chave_criptografia()
+
+    def test_chave_hex_caracteres_invalidos_rejeitado(self, monkeypatch):
+        """Hex com caracteres fora de 0-9 a-f A-F deve ser rejeitado."""
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", "G" * 64)
+        with pytest.raises(OAuthError):
+            _obter_chave_criptografia()
+
+    def test_chave_com_espaco_inicio_rejeitado(self, monkeypatch):
+        """Espaco no inicio da chave deve ser rejeitado (nao normaliza silenciosamente)."""
+        chave = Fernet.generate_key()
+        valida = chave.decode("ascii").rstrip("=")
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", " " + valida)
+        with pytest.raises(OAuthError):
+            _obter_chave_criptografia()
+
+    def test_chave_com_espaco_fim_rejeitado(self, monkeypatch):
+        """Espaco no fim da chave deve ser rejeitado (nao normaliza silenciosamente)."""
+        chave = Fernet.generate_key()
+        valida = chave.decode("ascii").rstrip("=")
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", valida + " ")
+        with pytest.raises(OAuthError):
+            _obter_chave_criptografia()
+
+    def test_chave_com_quebra_linha_rejeitado(self, monkeypatch):
+        """Quebra de linha na chave deve ser rejeitada (nao normaliza silenciosamente)."""
+        chave = Fernet.generate_key()
+        valida = chave.decode("ascii").rstrip("=")
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", valida + "\n")
+        with pytest.raises(OAuthError):
+            _obter_chave_criptografia()
+
+    def test_chave_apenas_whitespace_rejeitado(self, monkeypatch):
+        """Variavel contendo apenas espacos deve ser rejeitada como invalida."""
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", "   ")
+        with pytest.raises(OAuthError):
+            _obter_chave_criptografia()
+
 
 class TestIsolamentoEntreOficinas:
     def test_oficina_nao_veja_token_de_outra(self):

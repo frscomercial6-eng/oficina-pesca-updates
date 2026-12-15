@@ -66,24 +66,73 @@ class OAuthProviderError(OAuthError):
     """Provedor OAuth indisponivel ou resposta externa invalida."""
 
 
+def _decodificar_base64_urlsafe_strito(valor: str) -> bytes:
+    """Decodifica string base64 url-safe com validacao estrita do alfabeto.
+
+    Rejeita caracteres fora do alfabeto URL-safe (A-Z, a-z, 0-9, -, _)
+    e padding invalido.
+    """
+    urlsafe_alfabeto = set(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_="
+    )
+    if not valor or any(c not in urlsafe_alfabeto for c in valor):
+        raise ValueError("Caractere fora do alfabeto base64 url-safe.")
+    padding_needed = (4 - len(valor) % 4) % 4
+    valor_com_padding = valor + "=" * padding_needed
+    return base64.b64decode(valor_com_padding, altchars=b"-_", validate=True)
+
+
 def _obter_chave_criptografia() -> bytes:
     """Retorna a chave Fernet configurada.
 
-    Falha explicitamente se OFP_CENTRAL_OAUTH_ENCRYPTION_KEY estiver ausente
-    ou invalida. Nao gera chave temporaria em memoria.
+    Aceita os seguintes formatos da variavel OFP_CENTRAL_OAUTH_ENCRYPTION_KEY:
+    - String base64 url-safe valida de 32 bytes (formato nativo do Fernet).
+    - String hexadecimal de 64 caracteres (32 bytes brutos).
+    - String base64 url-safe duplamente codificada (uma camada eh removida).
+
+    Falha explicitamente se a variavel estiver ausente, invalida ou em
+    formato ambiguo. Nao gera chave temporaria em memoria.
     """
-    chave_env = os.getenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", "").strip()
-    if not chave_env:
+    chave_env = os.getenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY")
+    if chave_env is None or chave_env == "":
         raise OAuthConfigurationError(
             "OFP_CENTRAL_OAUTH_ENCRYPTION_KEY nao configurada. "
             "Defina a variavel antes de usar o gerenciador OAuth."
         )
+
+    # 1. Tentar como base64 url-safe direto (formato nativo Fernet).
     try:
-        return base64.urlsafe_b64decode(chave_env)
-    except Exception as exc:
-        raise OAuthConfigurationError(
-            "OFP_CENTRAL_OAUTH_ENCRYPTION_KEY invalida (deve ser base64 de 32 bytes)."
-        ) from exc
+        decodido = _decodificar_base64_urlsafe_strito(chave_env)
+        if len(decodido) == 32:
+            return base64.urlsafe_b64encode(decodido)
+    except Exception:
+        pass
+
+    # 2. Tentar como hexadecimal (64 caracteres = 32 bytes).
+    try:
+        if len(chave_env) == 64 and all(c in "0123456789abcdefABCDEF" for c in chave_env):
+            decodido = bytes.fromhex(chave_env)
+            if len(decodido) == 32:
+                return base64.urlsafe_b64encode(decodido)
+    except ValueError:
+        pass
+
+    # 3. Tentar remover uma camada de base64 duplamente codificada.
+    try:
+        primeira_camada = _decodificar_base64_urlsafe_strito(
+            chave_env
+        ).decode("ascii")
+        decodido = _decodificar_base64_urlsafe_strito(primeira_camada)
+        if len(decodido) == 32:
+            return primeira_camada.encode("ascii")
+    except Exception:
+        pass
+
+    raise OAuthConfigurationError(
+        "OFP_CENTRAL_OAUTH_ENCRYPTION_KEY invalida: esperado chave Fernet "
+        "base64 url-safe de 32 bytes, hex de 64 caracteres ou base64 "
+        "duplamente codificado."
+    )
 
 
 def _fernet() -> Fernet:
