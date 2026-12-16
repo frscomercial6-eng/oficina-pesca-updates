@@ -188,6 +188,14 @@ def _set_oauth_env(monkeypatch):
     monkeypatch.setenv("OFP_CENTRAL_OAUTH_REDIRECT_BASE", "https://oficina-pesca-updates2-4.onrender.com")
     monkeypatch.setenv("OFP_MELHOR_ENVIO_CLIENT_ID", "me-client-id")
     monkeypatch.setenv("OFP_MELHOR_ENVIO_CLIENT_SECRET", "me-client-secret")
+    monkeypatch.setenv("OFP_MELHOR_ENVIO_SANDBOX_CLIENT_ID", "me-sandbox-client-id")
+    monkeypatch.setenv(
+        "OFP_MELHOR_ENVIO_SANDBOX_CLIENT_SECRET", "me-sandbox-client-secret"
+    )
+    monkeypatch.setenv("OFP_MELHOR_ENVIO_PRODUCAO_CLIENT_ID", "me-producao-client-id")
+    monkeypatch.setenv(
+        "OFP_MELHOR_ENVIO_PRODUCAO_CLIENT_SECRET", "me-producao-client-secret"
+    )
     monkeypatch.setenv("OFP_SUPERFRETE_SANDBOX_CLIENT_ID", "sf-sandbox-client-id")
     monkeypatch.setenv(
         "OFP_SUPERFRETE_SANDBOX_CLIENT_SECRET",
@@ -229,7 +237,7 @@ class TestGeracaoUrlAutorizacao:
         try:
             url = mgr.gerar_url_autorizacao("oficina-123", "melhor_envio")
             assert "sandbox.melhorenvio.com.br/oauth/authorize" in url
-            assert "client_id=me-client-id" in url
+            assert "client_id=me-sandbox-client-id" in url
             assert "response_type=code" in url
             assert "state=" in url
             assert "redirect_uri=" in url
@@ -248,6 +256,7 @@ class TestGeracaoUrlAutorizacao:
 
     def test_gerar_url_sem_client_id_erro(self, monkeypatch):
         monkeypatch.delenv("OFP_MELHOR_ENVIO_CLIENT_ID", raising=False)
+        monkeypatch.delenv("OFP_MELHOR_ENVIO_SANDBOX_CLIENT_ID", raising=False)
         mgr, _ = _make_manager()
         try:
             with pytest.raises(OAuthError):
@@ -603,11 +612,21 @@ class TestChaveCriptografiaObrigatoria:
         resultado = _obter_chave_criptografia()
         assert resultado == primeira_camada.encode("ascii")
 
+    def test_chave_base64_com_padding_igual(self, monkeypatch):
+        chave = Fernet.generate_key()
+        # Fernet.generate_key() ja retorna com padding, mas testar com padding explicito
+        monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", chave.decode("ascii"))
+        resultado = _obter_chave_criptografia()
+        assert resultado == chave
+
     def test_criptografar_descriptografar_com_chave_hex(self, monkeypatch):
         chave_bruta = Fernet.generate_key()
         decodido = base64.urlsafe_b64decode(chave_bruta)
         hex_chave = decodido.hex()
         monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", hex_chave)
+        original = "token-teste-hex"
+        criptografado = _criptografar(original)
+        assert _descriptografar(criptografado) == original
         original = "token-teste-hex"
         criptografado = _criptografar(original)
         assert _descriptografar(criptografado) == original
@@ -624,6 +643,7 @@ class TestChaveCriptografiaObrigatoria:
         """Caracteres fora do alfabeto URL-safe (ex: +, /) devem ser rejeitados."""
         chave = Fernet.generate_key()
         valida = chave.decode("ascii").rstrip("=")
+        # Substituir um caracter valido por '+' (nao eh URL-safe)
         invalida = valida[:10] + "+" + valida[11:]
         monkeypatch.setenv("OFP_CENTRAL_OAUTH_ENCRYPTION_KEY", invalida)
         with pytest.raises(OAuthError):
@@ -918,6 +938,200 @@ class TestAmbienteSuperFrete:
             assert mgr.obter_token_acesso("oficina-sf", "superfrete") == (
                 "token-producao"
             )
+        finally:
+            _stop_manager(mgr)
+
+
+class TestAmbienteMelhorEnvio:
+    def test_sandbox_usa_endpoints_e_credenciais_de_sandbox(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("OFP_MELHOR_ENVIO_AMBIENTE", "sandbox")
+        mgr, client = _make_manager()
+        try:
+            url = mgr.gerar_url_autorizacao("oficina-sandbox", "melhor_envio")
+            assert url.startswith(
+                "https://sandbox.melhorenvio.com.br/oauth/authorize?"
+            )
+            assert "client_id=me-sandbox-client-id" in url
+
+            estado_row = client._tables["central_oauth_states"][0]
+            state = estado_row["state"]
+            assert estado_row["ambiente"] == "sandbox"
+
+            with patch("httpx.post") as mock_post:
+                mock_resp = mock_post.return_value
+                mock_resp.status_code = 200
+                mock_resp.json.return_value = {
+                    "access_token": "token-sandbox-me",
+                    "refresh_token": "refresh-sandbox-me",
+                    "expires_in": 2592000,
+                }
+                mock_resp.raise_for_status.return_value = None
+                mgr.trocar_codigo_por_token("melhor_envio", "code", state)
+
+            assert mock_post.call_args.args[0] == (
+                "https://sandbox.melhorenvio.com.br/oauth/token"
+            )
+            payload = mock_post.call_args.kwargs["data"]
+            assert payload["client_id"] == "me-sandbox-client-id"
+            assert payload["client_secret"] == "me-sandbox-client-secret"
+            assert client._tables["central_oauth_connections"][0]["ambiente"] == "sandbox"
+        finally:
+            _stop_manager(mgr)
+
+    def test_producao_usa_endpoints_e_credenciais_de_producao(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("OFP_MELHOR_ENVIO_AMBIENTE", "producao")
+        mgr, client = _make_manager()
+        try:
+            url = mgr.gerar_url_autorizacao("oficina-producao", "melhor_envio")
+            assert url.startswith("https://melhorenvio.com.br/oauth/authorize?")
+            assert "client_id=me-producao-client-id" in url
+
+            estado_row = client._tables["central_oauth_states"][0]
+            state = estado_row["state"]
+            assert estado_row["ambiente"] == "producao"
+
+            with patch("httpx.post") as mock_post:
+                mock_resp = mock_post.return_value
+                mock_resp.status_code = 200
+                mock_resp.json.return_value = {
+                    "access_token": "token-producao-me",
+                    "refresh_token": "refresh-producao-me",
+                    "expires_in": 2592000,
+                }
+                mock_resp.raise_for_status.return_value = None
+                mgr.trocar_codigo_por_token("melhor_envio", "code", state)
+
+            assert mock_post.call_args.args[0] == (
+                "https://melhorenvio.com.br/oauth/token"
+            )
+            payload = mock_post.call_args.kwargs["data"]
+            assert payload["client_id"] == "me-producao-client-id"
+            assert payload["client_secret"] == "me-producao-client-secret"
+            assert client._tables["central_oauth_connections"][0]["ambiente"] == "producao"
+        finally:
+            _stop_manager(mgr)
+
+    def test_sandbox_e_producao_coexistem_mesma_oficina(self, monkeypatch):
+        """Sandbox e Producao podem ter conexoes separadas para a mesma oficina."""
+        mgr, client = _make_manager()
+        try:
+            client._tables.setdefault("central_oauth_connections", []).extend(
+                [
+                    {
+                        "oficina_id": "oficina-me",
+                        "provider": "melhor_envio",
+                        "ambiente": "sandbox",
+                        "access_token_encrypted": _criptografar("token-sandbox-me"),
+                        "refresh_token_encrypted": _criptografar("refresh-sandbox-me"),
+                        "expires_at": None,
+                        "scope": "shipping-calculate",
+                        "sem_expiracao": False,
+                        "status": "ativo",
+                    },
+                    {
+                        "oficina_id": "oficina-me",
+                        "provider": "melhor_envio",
+                        "ambiente": "producao",
+                        "access_token_encrypted": _criptografar("token-producao-me"),
+                        "refresh_token_encrypted": _criptografar("refresh-producao-me"),
+                        "expires_at": None,
+                        "scope": "shipping-calculate",
+                        "sem_expiracao": False,
+                        "status": "ativo",
+                    },
+                ]
+            )
+
+            monkeypatch.setenv("OFP_MELHOR_ENVIO_AMBIENTE", "sandbox")
+            assert (
+                mgr.obter_token_acesso("oficina-me", "melhor_envio")
+                == "token-sandbox-me"
+            )
+
+            monkeypatch.setenv("OFP_MELHOR_ENVIO_AMBIENTE", "producao")
+            assert (
+                mgr.obter_token_acesso("oficina-me", "melhor_envio")
+                == "token-producao-me"
+            )
+        finally:
+            _stop_manager(mgr)
+
+    def test_upsert_producao_nao_sobrescreve_sandbox(self, monkeypatch):
+        mgr, client = _make_manager()
+        try:
+            # Seed conexao sandbox existente
+            client._tables.setdefault("central_oauth_connections", []).append(
+                {
+                    "oficina_id": "oficina-me",
+                    "provider": "melhor_envio",
+                    "ambiente": "sandbox",
+                    "access_token_encrypted": _criptografar("token-sandbox-me"),
+                    "status": "ativo",
+                }
+            )
+
+            # Simula upsert de producao (on_conflict por oficina_id, provider, ambiente)
+            mgr._armazenar_tokens(
+                "oficina-me",
+                "melhor_envio",
+                "producao",
+                "token-producao-me",
+                "refresh-producao-me",
+                None,
+                "shipping-calculate",
+                False,
+            )
+
+            rows = client._tables["central_oauth_connections"]
+            ambientes = {r["ambiente"] for r in rows}
+            assert ambientes == {"sandbox", "producao"}
+            sandbox_row = [r for r in rows if r["ambiente"] == "sandbox"][0]
+            assert _descriptografar(sandbox_row["access_token_encrypted"]) == (
+                "token-sandbox-me"
+            )
+        finally:
+            _stop_manager(mgr)
+
+    def test_credenciais_sandbox_nao_sao_aceitas_para_producao(
+        self, monkeypatch
+    ):
+        """Credenciais de sandbox nao devem ser usadas quando ambiente e producao."""
+        monkeypatch.setenv("OFP_MELHOR_ENVIO_AMBIENTE", "producao")
+        # Remove credenciais de producao, mantendo apenas sandbox
+        monkeypatch.delenv("OFP_MELHOR_ENVIO_PRODUCAO_CLIENT_ID", raising=False)
+        monkeypatch.delenv("OFP_MELHOR_ENVIO_PRODUCAO_CLIENT_SECRET", raising=False)
+        monkeypatch.delenv("OFP_MELHOR_ENVIO_CLIENT_ID", raising=False)
+        monkeypatch.delenv("OFP_MELHOR_ENVIO_CLIENT_SECRET", raising=False)
+        mgr, _ = _make_manager()
+        try:
+            with pytest.raises(OAuthConfigurationError):
+                mgr.gerar_url_autorizacao("oficina-producao", "melhor_envio")
+        finally:
+            _stop_manager(mgr)
+
+    @pytest.mark.parametrize("ambiente", ["sandbox", "homolog", "homologacao"])
+    def test_homologacao_normaliza_para_sandbox(
+        self, monkeypatch, ambiente
+    ):
+        monkeypatch.setenv("OFP_MELHOR_ENVIO_AMBIENTE", ambiente)
+        mgr, _ = _make_manager()
+        try:
+            url = mgr.gerar_url_autorizacao("oficina-homolog", "melhor_envio")
+            assert "sandbox.melhorenvio.com.br" in url
+            assert "me-sandbox-client-id" in url
+        finally:
+            _stop_manager(mgr)
+
+    def test_ambiente_invalido_falha_explicitamente(self, monkeypatch):
+        monkeypatch.setenv("OFP_MELHOR_ENVIO_AMBIENTE", "pre-producao")
+        mgr, _ = _make_manager()
+        try:
+            with pytest.raises(OAuthConfigurationError):
+                mgr.gerar_url_autorizacao("oficina", "melhor_envio")
         finally:
             _stop_manager(mgr)
 
