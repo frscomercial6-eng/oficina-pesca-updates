@@ -208,8 +208,31 @@ def _client_credentials(
         client_id = os.getenv(f"{prefixo}_CLIENT_ID", "").strip()
         client_secret = os.getenv(f"{prefixo}_CLIENT_SECRET", "").strip()
         return client_id, client_secret
-    client_id = os.getenv("OFP_MELHOR_ENVIO_CLIENT_ID", "").strip()
-    client_secret = os.getenv("OFP_MELHOR_ENVIO_CLIENT_SECRET", "").strip()
+    # Melhor Envio: credenciais separadas por ambiente.
+    ambiente = ambiente or _ambiente_provider(provider)
+    prefixo = (
+        "OFP_MELHOR_ENVIO_SANDBOX"
+        if ambiente == "sandbox"
+        else "OFP_MELHOR_ENVIO_PRODUCAO"
+    )
+    client_id = os.getenv(f"{prefixo}_CLIENT_ID", "").strip()
+    client_secret = os.getenv(f"{prefixo}_CLIENT_SECRET", "").strip()
+    if not client_id or not client_secret:
+        # Fallback temporario para variaveis legunas, com aviso explicito.
+        # Nao usavel silenciosamente para ambiente errado.
+        legado_id = os.getenv("OFP_MELHOR_ENVIO_CLIENT_ID", "").strip()
+        legado_secret = os.getenv("OFP_MELHOR_ENVIO_CLIENT_SECRET", "").strip()
+        if not client_id:
+            client_id = legado_id
+        if not client_secret:
+            client_secret = legado_secret
+        if client_id or client_secret:
+            print(
+                f"AVISO: Usando credenciais legadas OFP_MELHOR_ENVIO_CLIENT_* "
+                f"para ambiente {ambiente}. Configure "
+                f"OFP_MELHOR_ENVIO_{ambiente.upper()}_CLIENT_ID/SECRET.",
+                flush=True,
+            )
     return client_id, client_secret
 
 
