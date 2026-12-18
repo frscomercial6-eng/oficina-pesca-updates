@@ -1503,6 +1503,9 @@ def _localizar_iscc() -> str:
     for caminho in candidatos:
         if os.path.exists(caminho):
             return caminho
+    iscc_path = shutil.which("ISCC.exe") or shutil.which("ISCC")
+    if iscc_path:
+        return iscc_path
     raise FileNotFoundError("Inno Setup 6 (ISCC.exe) não encontrado.")
 
 

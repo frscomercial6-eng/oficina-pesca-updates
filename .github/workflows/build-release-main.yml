@@ -75,9 +75,11 @@ jobs:
         if: steps.precheck.outputs.run_build == 'true'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           choco install innosetup --no-progress -y
-          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
-            throw "Inno Setup (ISCC.exe) nÃ£o encontrado apÃ³s instalaÃ§Ã£o."
+          $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            throw "Inno Setup (ISCC.exe) não encontrado após instalação."
           }
 
       - name: Instalar dependÃªncias Python para build
