@@ -615,15 +615,22 @@ def autorizar_oauth(
 @router.get("/oauth/conexoes")
 def listar_conexoes_oauth(
     token: str = Depends(_bearer_token),
+    ambiente: str | None = None,
 ) -> dict[str, Any]:
-    """Conexoes OAuth da oficina do bearer (sem tokens ou credenciais)."""
+    """Conexoes OAuth da oficina do bearer (sem tokens ou credenciais).
+
+    Quando ``ambiente`` é informado, filtra apenas conexões daquele
+    ambiente (útil para verificar Sandbox e Produção separadamente).
+    """
     try:
         identity = _auth().require_installation(token)
     except Exception as exc:
         raise _map_error(exc) from exc
     oficina_da_identidade = str(identity.oficina_id or "").strip()
     try:
-        linhas = GerenciadorOAuth().listar_conexoes(oficina_da_identidade) or []
+        linhas = GerenciadorOAuth().listar_conexoes(
+            oficina_da_identidade, ambiente=ambiente
+        ) or []
     except Exception as exc:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,

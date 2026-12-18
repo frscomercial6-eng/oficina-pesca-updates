@@ -57,6 +57,7 @@ class FrmFinanceiro(ctk.CTkToplevel):
         ctk.CTkButton(self.frame_botoes, text=t('btn_estornar'), fg_color="#7f8c8d", width=130, command=self.estornar_lancamento).pack(side="left", padx=8, pady=15)
         ctk.CTkButton(self.frame_botoes, text=t('btn_excluir'), fg_color="#c0392b", width=130, command=self.excluir_lancamento).pack(side="left", padx=8, pady=15)
         ctk.CTkButton(self.frame_botoes, text=t('btn_exportar_csv'), fg_color="#2980b9", width=160, command=self.exportar_csv).pack(side="left", padx=8, pady=15)
+        ctk.CTkButton(self.frame_botoes, text=t('menu_relatorio'), fg_color="#6c3483", width=140, command=self.abrir_relatorio).pack(side="left", padx=8, pady=15)
         ctk.CTkButton(self.frame_botoes, text=t('btn_atualizar'), fg_color="#34495e", width=140, command=self.carregar_dados).pack(side="right", padx=10, pady=15)
 
         filter_frame = ctk.CTkFrame(content, fg_color="#1f2a38", corner_radius=20)
@@ -469,6 +470,16 @@ class FrmFinanceiro(ctk.CTkToplevel):
             messagebox.showinfo("Sucesso", "CSV exportado com sucesso.", parent=self)
         except Exception as e:
             messagebox.showerror("Erro", f"Nao foi possivel exportar: {e}", parent=self)
+
+    def abrir_relatorio(self):
+        """Abre o relatório de desempenho chamando o método do menu principal."""
+        try:
+            if hasattr(self.master, "abrir_relatorio"):
+                self.master.abrir_relatorio()
+            else:
+                messagebox.showwarning("Aviso", "Função de relatório não disponível.", parent=self)
+        except Exception as e:
+            messagebox.showerror("Erro", f"Não foi possível abrir o relatório: {e}", parent=self)
 
     def carregar_dados(self):
         if not hasattr(self, "tab_caixa") or not self.tab_caixa.winfo_exists():

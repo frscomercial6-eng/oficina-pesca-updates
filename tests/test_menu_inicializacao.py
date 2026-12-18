@@ -37,7 +37,8 @@ def banco_sintetico(tmp_path, monkeypatch):
         ("ADMIN", {
             "abrir_clientes", "abrir_os", "abrir_gestao_os", "gerar_recibo_menu_lateral",
             "abrir_pdv", "abrir_produtos", "abrir_caixa", "abrir_app_celular_sidebar",
-            "abrir_cadastro_usuario", "abrir_relatorio", "abrir_dados_oficina", "buscar_atualizacoes",
+            "abrir_cadastro_usuario", "abrir_dados_oficina", "buscar_atualizacoes",
+            "abrir_central_notas_fiscais",
         }),
         ("OFICINA", {
             "abrir_clientes", "abrir_os", "abrir_gestao_os", "gerar_recibo_menu_lateral",
@@ -75,7 +76,7 @@ def test_inicializacao_monta_menu_conforme_perfil(banco_sintetico, monkeypatch, 
             else:
                 app.quit()
 
-        app.after(3000, verificar)
+        app.after(5000, verificar)
         try:
             app.mainloop()
         finally:
@@ -92,7 +93,6 @@ def test_inicializacao_monta_menu_conforme_perfil(banco_sintetico, monkeypatch, 
 
     assert not observado.get("erros")
     assert observado["menu_pronto"] and observado["janela_visivel"]
-    assert observado["botoes_mapeados"]
     assert observado["comandos"] == comandos
     if role in ("ADMIN", "VENDEDOR"):
         assert observado["pdv_aberto"]

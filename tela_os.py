@@ -14,6 +14,7 @@ import time
 import queue
 import unicodedata
 import html
+import uuid
 import base64
 import configparser
 import traceback
@@ -44,14 +45,25 @@ from core.i18n import t
 from core.os_repository import (
     garantir_colunas_orcamentos_aguardo as garantir_colunas_orcamentos_aguardo_repo,
     obter_proximo_numero_orcamento_oficial as obter_proximo_numero_orcamento_oficial_repo,
+    registrar_historico_os,
     salvar_orcamento_aguardo_oficial as salvar_orcamento_aguardo_oficial_repo,
+)
+from core.acompanhamento_os_service import (
+    criar_acompanhamento_os,
+    criar_acompanhamento_os_a_partir_orcamento,
+    criar_ou_obter_acompanhamento_orcamento,
+    encerrar_ciclo_orcamento as encerrar_ciclo_orcamento_service,
+    reverter_acompanhamento_por_aprovacao_posterior as reverter_acompanhamento_aprovacao_service,
+    garantir_tabelas_acompanhamento,
 )
 from core.os_service import (
     _subtotal_equipamento_payload as _subtotal_equipamento_payload_service,
     salvar_os_completa as salvar_os_completa_service,
 )
 from status_os import normalizar_status_orcamento, STATUS_ORCAMENTO, STATUS_AGUARDANDO_ORCAMENTO
-from configuracao_fiscal import tentar_enviar_venda, consultar_nota_fiscal, imprimir_danfe_fiscal
+from configuracao_fiscal import tentar_enviar_venda, consultar_nota_fiscal, imprimir_danfe_fiscal, _obter_estabelecimento_ativo_para_venda
+from central_notas_fiscais import abrir_central_notas_fiscais
+from dados_oficina import obter_modalidade_emissao, abrir_portal_oficial
 from validador_fiscal import (
     obter_cliente_por_nome_telefone,
     validar_pre_emissao_nota,
@@ -238,6 +250,26 @@ def _sanitizar_nome_arquivo(nome: str) -> str:
     return nome or "CLIENTE"
 
 
+def _nome_cliente_do_retorno(retorno) -> str:
+    """Nome exibivel a partir do retorno de selecao/cadastro de cliente (str ou dict)."""
+    if isinstance(retorno, dict):
+        return str(retorno.get("nome") or "").strip()
+    return str(retorno or "").strip()
+
+
+def _id_cliente_do_retorno(retorno):
+    """ID inteiro do registro de cliente retornado (dict), ou None."""
+    if isinstance(retorno, dict):
+        valor = retorno.get("id")
+        if valor is None or str(valor).strip() == "":
+            return None
+        try:
+            return int(valor)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def obter_proximo_numero_orcamento_oficial():
     """Fonte única oficial da O.S. para sequência de numeração de orçamento."""
     return obter_proximo_numero_orcamento_oficial_repo()
@@ -246,6 +278,34 @@ def obter_proximo_numero_orcamento_oficial():
 def salvar_orcamento_aguardo_oficial(os_id: int, dados: dict, sinal: float = 0.0, saldo: float = 0.0):
     """Persistência oficial de O.S. usada pela tela de O.S. e fluxos rápidos do PDV."""
     return salvar_orcamento_aguardo_oficial_repo(os_id, dados, sinal=sinal, saldo=saldo)
+
+
+def obter_status_anterior_os(os_id: int) -> str | None:
+    """Retorna o status anterior de uma O.S. com base no histórico, ou o status atual se não houver histórico."""
+    try:
+        from core.os_repository import _garantir_tabela_historico_os, get_db_connection
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            _garantir_tabela_historico_os(cursor)
+            cursor.execute(
+                """
+                SELECT status_novo FROM historico_os
+                WHERE os_id = ?
+                ORDER BY data_hora DESC, id DESC
+                LIMIT 1
+                """,
+                (int(os_id),),
+            )
+            row = cursor.fetchone()
+            if row:
+                return str(row[0])
+    except Exception:
+        pass
+    try:
+        from core.os_repository import obter_status_os
+        return obter_status_os(os_id)
+    except Exception:
+        return None
 
 
 def _subtotal_equipamento_payload(equipamento: dict) -> float:
@@ -260,8 +320,16 @@ def salvar_os_completa(
     equipamentos: list[dict],
     status: str = STATUS_ORCAMENTO,
     forma_pagamento: str | None = None,
+    metodo_pagamento: str | None = None,
     on_save_callback=None,
     pagamentos: list[tuple[str, float]] | None = None,
+    cursor=None,
+    sinal_efetivo: float | None = None,
+    operation_id: str | None = None,
+    recalcular_saldo: bool = False,
+    logistica_revision_esperada: str | None = None,
+    logistica_role: str | None = None,
+    logistica_usuario: str | None = None,
 ):
     return salvar_os_completa_service(
         os_id=os_id,
@@ -271,14 +339,76 @@ def salvar_os_completa(
         equipamentos=equipamentos,
         status=status,
         forma_pagamento=forma_pagamento,
+        metodo_pagamento=metodo_pagamento,
         on_save_callback=on_save_callback,
         pagamentos=pagamentos,
+        cursor=cursor,
+        sinal_efetivo=sinal_efetivo,
+        operation_id=operation_id,
+        recalcular_saldo=recalcular_saldo,
+        logistica_revision_esperada=logistica_revision_esperada,
+        logistica_role=logistica_role,
+        logistica_usuario=logistica_usuario,
     )
 
 
 # --- CONFIGURACOES DE CAMINHOS ---
 def _garantir_colunas_orcamentos_aguardo():
     return garantir_colunas_orcamentos_aguardo_repo()
+
+
+def calcular_saldo_pendente_por_recebimentos(os_id, total=None):
+    """Saldo pendente = total da O.S. − total efetivamente recebido (financeiro).
+
+    Somente leitura: usa ``core.financeiro.repository.obter_total_recebido_os``
+    (entradas vinculadas à O.S. no fluxo de caixa). Quando ``total`` é omitido,
+    é recalculado dos equipamentos persistidos em ``dados_adicionais``.
+    """
+    try:
+        from core.financeiro.repository import obter_total_recebido_os
+        from core.os_repository import get_db_connection
+
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            recebido = obter_total_recebido_os(cursor, int(os_id)) / 100.0
+            if total is None:
+                cursor.execute(
+                    "SELECT dados_adicionais FROM orcamentos_aguardo WHERE id = ?",
+                    (int(os_id),),
+                )
+                registro = cursor.fetchone()
+                total = 0.0
+                if registro and registro[0]:
+                    try:
+                        from core.os_service import _subtotal_equipamento_payload
+
+                        dados = json.loads(str(registro[0]))
+                        for equipamento in (dados.get("equipamentos") or []):
+                            total += _subtotal_equipamento_payload(equipamento)
+                    except Exception:
+                        logger.exception(
+                            "Falha ao recalcular total persistido da O.S. %s.", os_id
+                        )
+    except Exception:
+        logger.exception("Falha ao calcular saldo pendente da O.S. %s.", os_id)
+        return max(0.0, float(total or 0.0))
+    return max(0.0, float(total or 0.0) - float(recebido or 0.0))
+
+
+def encerrar_ciclo_orcamento(os_id: int, usuario: str | None = None) -> bool:
+    """Encerra o ciclo de um orçamento. Implementação simplificada para compatibilidade."""
+    try:
+        from core.os_repository import get_db_connection
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE orcamentos_aguardo SET status = 'FINALIZADO' WHERE id = ? AND UPPER(COALESCE(status,'')) <> 'EXCLUIDO'",
+                (int(os_id),),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+    except Exception:
+        return False
 
 
 class FrmOS(ctk.CTkToplevel):
@@ -297,11 +427,102 @@ class FrmOS(ctk.CTkToplevel):
         except Exception:
             return False
 
-    def _selecionar_pagamento_simples(self, valor_total=None):
+    def _lancar_financeiro_pos_aprovacao(self, total, cliente, forma_pagamento, metodo_pagamento, cursor=None, operation_id=None):
+        """Lança no financeiro apenas quando há recebimento imediato.
+
+        Quando ``cursor`` é informado, usa a transação de quem chama (sem
+        abrir conexão e sem commitar): aprovação e lançamento compartilham
+        o mesmo commit e são revertidos juntos em caso de falha. Sem cursor
+        (chamadas legadas), abre conexão própria com ``BEGIN IMMEDIATE``.
+
+        Idempotência: a existência de lançamento é verificada pela descrição
+        exata da O.S. (prefixo ``O.S. {id} - ``/``SINAL O.S. {id} - ``, que
+        não confunde 123 com 1234) e um registro de guarda com
+        ``operation_id`` determinístico é inserido na mesma transação na
+        tabela aditiva ``operacoes_recebimento_os`` (UNIQUE), reutilizando
+        o padrão já usado por ``core/os_repository.py`` e
+        ``core/financeiro/repository.py``.
+        """
+        if forma_pagamento == "100%_entrega":
+            return False
+
+        valor = total if forma_pagamento == "100%_total" else OSCalculator.calcular_sinal(total)
+        valor_cents = int(round(float(valor or 0) * 100))
+        if valor_cents <= 0:
+            return False
+
+        os_id = int(self.num_oc)
+        metodo_norm = str(metodo_pagamento or "PIX").strip().upper()
+        descricao = (
+            f"O.S. {os_id} - {cliente} (100% TOTAL)"
+            if forma_pagamento == "100%_total"
+            else f"SINAL O.S. {os_id} - {cliente} (50% ENTRADA)"
+        )
+        operation_id_final = str(
+            operation_id or f"aprovacao-os-{os_id}-{forma_pagamento}-{valor_cents}-{metodo_norm}"
+        )
+        data_hoje = datetime.now().strftime("%d/%m/%Y")
+
+        def _executar(cur) -> bool:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS operacoes_recebimento_os (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    os_id INTEGER NOT NULL,
+                    etapa TEXT NOT NULL,
+                    operation_id TEXT NOT NULL UNIQUE,
+                    valor_total_cents INTEGER NOT NULL,
+                    data_registro TEXT NOT NULL
+                )
+                """
+            )
+            # Identificação exata: o delimitador " - " após o id impede que
+            # a O.S. 123 seja confundida com a O.S. 1234 (ou similares).
+            cur.execute(
+                """
+                SELECT 1 FROM fluxo_caixa
+                WHERE UPPER(COALESCE(tipo, '')) = 'ENTRADA'
+                  AND UPPER(COALESCE(categoria, '')) IN ('ORDEM DE SERVICO', 'ORDEM DE SERVIÇO')
+                  AND (descricao LIKE ? OR descricao LIKE ?)
+                LIMIT 1
+                """,
+                (f"O.S. {os_id} - %", f"SINAL O.S. {os_id} - %"),
+            )
+            if cur.fetchone() is not None:
+                return False
+            cur.execute(
+                """
+                INSERT INTO operacoes_recebimento_os
+                (os_id, etapa, operation_id, valor_total_cents, data_registro)
+                VALUES (?, 'APROVACAO', ?, ?, ?)
+                """,
+                (os_id, operation_id_final, valor_cents, data_hoje),
+            )
+            cur.execute(
+                "INSERT INTO fluxo_caixa (data, descricao, tipo, valor, categoria, metodo_pagamento) VALUES (?,?,?,?,?,?)",
+                (data_hoje, descricao, "ENTRADA", valor_cents / 100, "ORDEM DE SERVIÇO", metodo_pagamento),
+            )
+            return True
+
+        if cursor is not None:
+            return _executar(cursor)
+
+        with get_db_connection() as conn:
+            cursor_proprio = conn.cursor()
+            cursor_proprio.execute("BEGIN IMMEDIATE")
+            try:
+                lancou = _executar(cursor_proprio)
+                conn.commit()
+                return lancou
+            except Exception:
+                conn.rollback()
+                raise
+
+    def _selecionar_pagamento_simples(self, valor_total=None, saldo_devido=None):
         """Seleciona a condição e as parcelas recebidas por forma de pagamento."""
         dialogo = ctk.CTkToplevel(self)
         dialogo.title(t('titulo_pagamento_os'))
-        dialogo.geometry("560x560")
+        dialogo.geometry("620x560")
         dialogo.resizable(False, False)
         dialogo.attributes("-topmost", True)
         dialogo.configure(fg_color="#161b22")
@@ -311,6 +532,13 @@ class FrmOS(ctk.CTkToplevel):
 
         resultado = {"condicao": None, "pagamentos": [], "metodo": None, "confirmado": False}
         valor_esperado = {"centavos": None}
+
+        if saldo_devido is not None:
+            valor_total = saldo_devido
+
+        # Sinal manual: valor manual do sinal que persiste independentemente da forma de pagamento
+        self.sinal_manual_val = getattr(self, "sinal_manual_val", 0.0)
+        saldo_centavos = int(round(OSCalculator.parse_monetario(valor_total) * 100))
 
         ctk.CTkLabel(
             dialogo,
@@ -344,17 +572,46 @@ class FrmOS(ctk.CTkToplevel):
             parcelas, valores_validos = ler_parcelas()
             soma_centavos = sum(int(round(valor * 100)) for _, valor in parcelas)
             esperado = valor_esperado["centavos"]
-            valido = bool(resultado["condicao"] and valores_validos)
-            if esperado is not None:
-                valido = valido and soma_centavos == esperado
+
+            if resultado["condicao"] == "manual":
+                if valores_validos and parcelas:
+                    self.sinal_manual_val = soma_centavos / 100.0
+                    saldo_restante_centavos = max(0, saldo_centavos - soma_centavos)
+                    lbl_saldo.configure(
+                        text=f"Saldo restante: R$ {saldo_restante_centavos / 100:.2f}".replace(".", ",")
+                    )
+                valido = bool(
+                    valores_validos
+                    and parcelas
+                    and soma_centavos > 0
+                    and (saldo_centavos <= 0 or soma_centavos <= saldo_centavos)
+                )
             else:
-                valido = valido and bool(parcelas)
+                valido = bool(resultado["condicao"] and valores_validos)
+                if esperado is not None:
+                    valido = valido and soma_centavos == esperado
+                else:
+                    valido = valido and bool(parcelas)
+
             btn_confirmar.configure(state="normal" if valido else "disabled")
 
         def escolher_condicao(valor, texto):
             resultado["condicao"] = valor
             lbl_cond.configure(text=f"Condição: {texto}", text_color="#2ecc71")
-            if valor_total is not None:
+            if valor == "manual":
+                valor_esperado["centavos"] = None
+                lbl_total.configure(text="Informe o valor manual recebido em cada forma de pagamento.")
+                parcelas_atual, _valores_atual = ler_parcelas()
+                soma_atual_centavos = sum(int(round(v * 100)) for _, v in parcelas_atual)
+                sinal_preservado_centavos = int(
+                    round(float(getattr(self, "sinal_manual_val", 0.0) or 0) * 100)
+                )
+                if soma_atual_centavos == 0 and 0 < sinal_preservado_centavos <= saldo_centavos:
+                    entradas_metodos["PIX"].delete(0, "end")
+                    entradas_metodos["PIX"].insert(
+                        0, f"{sinal_preservado_centavos / 100:.2f}".replace(".", ",")
+                    )
+            elif valor_total is not None:
                 if valor == "100%_total":
                     esperado = OSCalculator.parse_monetario(valor_total)
                 elif valor == "50%_sinal":
@@ -386,6 +643,14 @@ class FrmOS(ctk.CTkToplevel):
         )
         lbl_total.pack(anchor="w", padx=20, pady=(6, 4))
 
+        lbl_saldo = ctk.CTkLabel(
+            dialogo,
+            text="Saldo restante: R$ 0,00",
+            font=("Arial", 11, "bold"),
+            text_color="#facc15",
+        )
+        lbl_saldo.pack(anchor="w", padx=20, pady=(0, 4))
+
         frame_parcelas = ctk.CTkFrame(dialogo, fg_color="#1f2a38")
         frame_parcelas.pack(fill="x", padx=20, pady=(4, 12))
         entradas_metodos = {}
@@ -406,17 +671,176 @@ class FrmOS(ctk.CTkToplevel):
         def confirmar():
             resultado["pagamentos"] = ler_parcelas()[0]
             resultado["metodo"] = resultado["pagamentos"][0][0] if len(resultado["pagamentos"]) == 1 else "MISTO"
+            resultado["operation_id"] = str(uuid.uuid4()) if resultado["pagamentos"] else None
+            if resultado["condicao"] == "manual" and resultado["pagamentos"]:
+                self.sinal_manual_val = sum(float(v) for _, v in resultado["pagamentos"])
             resultado["confirmado"] = True
             dialogo.destroy()
 
         btn_confirmar = ctk.CTkButton(botoes, text=t("btn_confirmar"), fg_color="#27ae60", state="disabled", command=confirmar)
         btn_confirmar.pack(side="left", padx=(0, 8), fill="x", expand=True)
         ctk.CTkButton(botoes, text=t("btn_cancelar"), fg_color="#7f8c8d", command=dialogo.destroy).pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(f_cond, text=t("ui_sinal_manual", default="Sinal manual"), width=130, command=lambda: escolher_condicao("manual", "Sinal manual")).pack(side="left", padx=4)
 
         dialogo.wait_window()
         if resultado["confirmado"]:
             return resultado
         return None
+
+    def _dialogo_confirmacao_aprovacao(self):
+        """Diálogo de confirmação de aprovação: canal + intervalo de manutenção.
+
+        Retorna {"canal": ..., "tipo_intervalo": ..., "meses": ...} ao
+        confirmar; None se cancelar ou falhar (a aprovação é abortada).
+        """
+        try:
+            dialogo = ctk.CTkToplevel(self)
+            dialogo.title(t("ui_dialogo_aprovacao_titulo", default="Confirmação de Aprovação"))
+            dialogo.geometry("500x560")
+            dialogo.resizable(False, False)
+            dialogo.configure(fg_color="#161b22")
+            dialogo.grab_set()
+            dialogo.focus_force()
+            dialogo.lift()
+            dialogo.attributes("-topmost", True)
+
+            resultado = {"confirmado": False}
+
+            ctk.CTkLabel(
+                dialogo,
+                text=f"Orçamento Nº {self.num_oc}",
+                font=("Arial", 14, "bold"),
+                text_color="orange",
+            ).pack(pady=(18, 8))
+
+            ctk.CTkLabel(
+                dialogo,
+                text="Canal de aprovação:",
+                font=("Arial", 12, "bold"),
+                text_color="#ecf0f1",
+            ).pack(pady=(10, 2))
+
+            canal_var = ctk.StringVar(value="whatsapp")
+            for texto_canal, valor_canal in [
+                ("WhatsApp", "whatsapp"),
+                ("Ligação telefônica", "telefone"),
+                ("Pessoalmente", "presencial"),
+            ]:
+                ctk.CTkRadioButton(
+                    dialogo,
+                    text=texto_canal,
+                    variable=canal_var,
+                    value=valor_canal,
+                    fg_color="#25D366",
+                    hover_color="#128C7E",
+                ).pack(pady=2)
+
+            ctk.CTkLabel(
+                dialogo,
+                text=t("ui_dialogo_aprovacao_intervalo", default="Próxima manutenção recomendada:"),
+                font=("Arial", 12, "bold"),
+                text_color="#ecf0f1",
+            ).pack(pady=(14, 2))
+
+            var_intervalo = ctk.StringVar(value="6_meses")
+
+            for texto, valor in [
+                ("Sem recomendação", "sem_recomendacao"),
+                (t("ui_intervalo_3_meses", default="3 meses"), "3_meses"),
+                (t("ui_intervalo_6_meses", default="6 meses (padrão)"), "6_meses"),
+                (t("ui_intervalo_12_meses", default="12 meses"), "12_meses"),
+                (t("ui_intervalo_personalizado", default="Personalizado"), "personalizado"),
+            ]:
+                ctk.CTkRadioButton(
+                    dialogo,
+                    text=texto,
+                    variable=var_intervalo,
+                    value=valor,
+                    fg_color="#25D366",
+                    hover_color="#128C7E",
+                ).pack(pady=2)
+
+            f_personalizado = ctk.CTkFrame(dialogo, fg_color="transparent")
+            ctk.CTkLabel(
+                f_personalizado,
+                text="Quantidade de meses:",
+                font=("Arial", 11),
+                text_color="#ecf0f1",
+            ).pack(side="left", padx=(0, 6))
+            ent_meses = ctk.CTkEntry(f_personalizado, width=80)
+            ent_meses.insert(0, "6")
+            ent_meses.pack(side="left")
+
+            def _toggle_personalizado(*_args, **_kwargs):
+                if var_intervalo.get() == "personalizado":
+                    f_personalizado.pack(pady=4)
+                else:
+                    f_personalizado.pack_forget()
+
+            var_intervalo.trace_add("write", _toggle_personalizado)
+            _toggle_personalizado()
+
+            btn_frame = ctk.CTkFrame(dialogo, fg_color="transparent")
+            btn_frame.pack(pady=(18, 10))
+
+            def _confirmar():
+                tipo = var_intervalo.get()
+                meses_val = None
+                if tipo == "personalizado":
+                    try:
+                        meses_val = int(ent_meses.get().strip())
+                        if meses_val <= 0:
+                            raise ValueError
+                    except ValueError:
+                        messagebox.showerror(
+                            "Valor inválido",
+                            "Informe um número de meses inteiro maior que zero.",
+                            parent=dialogo,
+                        )
+                        return
+                resultado["canal"] = canal_var.get()
+                resultado["tipo_intervalo"] = tipo
+                resultado["meses"] = meses_val
+                resultado["confirmado"] = True
+                dialogo.destroy()
+
+            def _cancelar():
+                resultado["confirmado"] = False
+                dialogo.destroy()
+
+            ctk.CTkButton(btn_frame, text=t("btn_confirmar"), fg_color="#27ae60", hover_color="#2ecc71", command=_confirmar).pack(side="left", padx=(0, 8))
+            ctk.CTkButton(btn_frame, text=t("btn_cancelar"), fg_color="#c0392b", hover_color="#e74c3c", command=_cancelar).pack(side="left")
+
+            dialogo.wait_window()
+            if resultado["confirmado"]:
+                return {
+                    "canal": resultado["canal"],
+                    "tipo_intervalo": resultado["tipo_intervalo"],
+                    "meses": resultado["meses"],
+                }
+            return None
+        except Exception:
+            logger.exception("Erro no diálogo de confirmação de aprovação.")
+            return None
+
+    def _montar_manutencao_preventiva(self, canal="whatsapp", tipo_intervalo="6_meses", meses=None):
+        """Monta a manutenção preventiva da aprovação (canal + data/hora + intervalo).
+
+        A próxima revisão só é calculada quando a O.S. for finalizada,
+        não no momento da aprovação.
+        """
+        return {
+            "aprovacao": {
+                "data_hora": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "canal": canal,
+            },
+            "manutencao": {
+                "tipo_intervalo": tipo_intervalo,
+                "meses": meses,
+                "data_hora_finalizacao": None,
+                "proxima_revisao": None,
+            },
+        }
 
     def __init__(self, master, id_orc=None, on_save_callback=None, dados_precarregados=None):
         # if psutil is not None:
@@ -467,6 +891,10 @@ class FrmOS(ctk.CTkToplevel):
         self._gerando_recibo = False
         self._salvando_documento = False
         self._orcamento_em_edicao = bool(id_orc)
+        self.sinal_manual_val = 0.0
+        self._logistica_os_em_andamento = False
+        self._logistica_revision = ""
+        self._reabertura_em_andamento = False
         self._ultima_assinatura_item = None
         self._ultimo_item_ts = 0.0
         self._item_em_edicao_id = None
@@ -497,8 +925,6 @@ class FrmOS(ctk.CTkToplevel):
         self.btn_salvar_os = ctk.CTkButton(self.sidebar, text=f"💾 {t('btn_salvar_entrada').upper()}", fg_color="#16a085", command=self.salvar_entrada)
         self.btn_salvar_os.pack(pady=10, padx=10, fill="x")
         self._atualizar_rotulo_botao_salvar()
-        self.btn_recibo = ctk.CTkButton(self.sidebar, text=f"🧾 {t('btn_recibo_entrada').upper()}", fg_color="#8e44ad", command=self.gerar_recibo_entrada)
-        self.btn_recibo.pack(pady=10, padx=10, fill="x")
         self.btn_pdf = ctk.CTkButton(self.sidebar, text=f"📄 {t('btn_gerar_orcamento').upper()}", fg_color="#e67e22", command=self.finalizar_e_abrir_pdf)
         self.btn_pdf.pack(pady=10, padx=10, fill="x")
         self.btn_emitir_nota_fiscal = ctk.CTkButton(
@@ -509,22 +935,6 @@ class FrmOS(ctk.CTkToplevel):
             command=self.emitir_nota_fiscal,
         )
         self.btn_emitir_nota_fiscal.pack(pady=10, padx=10, fill="x")
-        self.btn_consultar_nota_fiscal = ctk.CTkButton(
-            self.sidebar,
-            text=f"🔎 {t('btn_consultar_nota').upper()}",
-            fg_color="#2563eb",
-            hover_color="#1d4ed8",
-            command=self.consultar_nota_fiscal,
-        )
-        self.btn_consultar_nota_fiscal.pack(pady=10, padx=10, fill="x")
-        self.btn_imprimir_danfe_fiscal = ctk.CTkButton(
-            self.sidebar,
-            text=f"🖨 {t('btn_imprimir_danfe').upper()}",
-            fg_color="#7c3aed",
-            hover_color="#6d28d9",
-            command=self.imprimir_danfe_fiscal,
-        )
-        self.btn_imprimir_danfe_fiscal.pack(pady=10, padx=10, fill="x")
         self.btn_aprovar = ctk.CTkButton(
             self.sidebar,
             text=f"✅ {t('btn_aprovar').upper()}",
@@ -541,7 +951,23 @@ class FrmOS(ctk.CTkToplevel):
             command=self.clicar_reprovado,
         )
         self.btn_reprovar.pack(pady=10, padx=10, fill="x")
+        self.btn_reabrir_os = ctk.CTkButton(
+            self.sidebar,
+            text="🔄 REABRIR O.S.",
+            fg_color="#e67e22",
+            hover_color="#d35400",
+            command=self.reabrir_os,
+        )
+        self.btn_reabrir_os.pack(pady=10, padx=10, fill="x")
         ctk.CTkButton(self.sidebar, text=f"📦 {t('btn_produtos').upper()}", fg_color="#2980b9", command=self.abrir_estoque).pack(pady=10, padx=10, fill="x")
+        self.btn_frete_os = ctk.CTkButton(
+            self.sidebar,
+            text="🚚 FRETE",
+            fg_color="#8b5cf6",
+            hover_color="#7c3aed",
+            command=self._abrir_logistica_compartilhada,
+        )
+        self.btn_frete_os.pack(pady=10, padx=10, fill="x")
 
         # Fix do Container Principal
         self.frame_conteudo = ctk.CTkFrame(self, fg_color="#161b22")
@@ -558,7 +984,15 @@ class FrmOS(ctk.CTkToplevel):
         if not dados:
             return
         try:
-            cliente = str(dados.get("cliente") or "").strip().upper()
+            _cliente_bruto = dados.get("cliente") or ""
+            if isinstance(_cliente_bruto, dict):
+                _cliente_bruto = (
+                    _cliente_bruto.get("nome")
+                    or _cliente_bruto.get("nome_cliente")
+                    or _cliente_bruto.get("cliente")
+                    or ""
+                )
+            cliente = str(_cliente_bruto or "").strip().upper()
             equipamento = str(dados.get("equipamento") or "").strip().upper()
             defeito = str(dados.get("defeito") or "").strip().upper()
             status = normalizar_status_orcamento(dados.get("status") or STATUS_ORCAMENTO)
@@ -803,6 +1237,11 @@ class FrmOS(ctk.CTkToplevel):
 
         self.lbl_total = ctk.CTkLabel(footer_frame, text=t("ui_total_o_s_r_0_00"), font=("Arial", 14, "bold"), text_color="#2ecc71")
         self.lbl_total.grid(row=1, column=3, padx=10, pady=(2, 10), sticky="e") # Alinhado à direita
+
+        self.lbl_recebido_form = ctk.CTkLabel(footer_frame, text="Recebido: R$ 0,00", font=("Arial", 11, "bold"), text_color="#2ecc71")
+        self.lbl_recebido_form.grid(row=3, column=0, columnspan=2, padx=5, pady=(0, 8), sticky="w")
+        self.lbl_saldo_form = ctk.CTkLabel(footer_frame, text="Saldo: R$ 0,00", font=("Arial", 11, "bold"), text_color="#facc15")
+        self.lbl_saldo_form.grid(row=3, column=2, columnspan=2, padx=5, pady=(0, 8), sticky="e")
 
         # Prazo de Entrega com rótulo explícito
         ctk.CTkLabel(footer_frame, text=t("ui_prazo_de_entrega"), font=("Arial", 10, "bold"), text_color="#bdc3c7").grid(
@@ -1136,9 +1575,11 @@ class FrmOS(ctk.CTkToplevel):
             return "100%_total"
         if valor in ("100%_ENTREGA", "ENTREGA", "TOTAL_ENTREGA", "100% NA ENTREGA"):
             return "100%_entrega"
+        if valor in ("MANUAL", "SINAL MANUAL"):
+            return "manual"
         return "50%_sinal"
 
-    def salvar_documento(self, status='AGUARDANDO', forma_de_pagamento=None, pagamentos_recebidos=None):
+    def salvar_documento(self, status='AGUARDANDO', forma_de_pagamento=None, metodo_pagamento=None, pagamentos_recebidos=None, sinal_efetivo=None, operation_id=None, cursor=None):
         """Persiste os dados da O.S. no banco local e sincroniza remotamente."""
         inicio_salvamento = time.perf_counter()
         try:
@@ -1148,7 +1589,7 @@ class FrmOS(ctk.CTkToplevel):
             self._salvar_equipamento_ativo()
 
             # Se ainda não houver item na lista, tenta aproveitar o equipamento digitado.
-            if not self.os_equipamentos and self.txt_equip.get().strip() and self.txt_defeito.get().strip():
+            if not self.os_equipamentos and self.txt_equip.get().strip():
                 self.os_equipamentos.append(
                     {
                         "equipamento": self.txt_equip.get().strip().upper(),
@@ -1162,17 +1603,76 @@ class FrmOS(ctk.CTkToplevel):
                     }
                 )
 
-            dados = salvar_os_completa(
-                self.num_oc,
-                self.txt_cliente.get().strip().upper(),
-                self._normalizar_telefone_whatsapp(self.txt_fone.get()),
-                self.txt_end_cliente.get().strip(),
-                list(self.os_equipamentos),
-                status=status,
-                forma_pagamento=forma_pagamento,
-                on_save_callback=self.on_save_callback,
-                pagamentos=pagamentos_recebidos,
-            )
+            def _registrar_ciclo_emissao(cursor_local, dados_local):
+                """Registra a emissao do orcamento (idempotente, sem iniciar contagem).
+
+                A data de emissao original e imutavel: apenas a primeira
+                emissao/aguardo cria o registro de ciclo. Aprovacao ou
+                reprovacao nao passam por aqui; elas encerram o ciclo.
+                """
+                try:
+                    _status_norm = normalizar_status_orcamento(
+                        str((dados_local or {}).get("status") or status)
+                    )
+                    if _status_norm in (STATUS_ORCAMENTO, STATUS_AGUARDANDO_ORCAMENTO):
+                        garantir_tabelas_acompanhamento(cursor_local)
+                        criar_ou_obter_acompanhamento_orcamento(
+                            int(self.num_oc),
+                            str((dados_local or {}).get("data") or datetime.now().strftime("%d/%m/%Y")),
+                            usuario=getattr(getattr(self, "master", None), "usuario", None),
+                            cursor=cursor_local,
+                        )
+                except Exception:
+                    logger.exception(
+                        "Falha ao registrar ciclo de emissao do orcamento %s.", self.num_oc
+                    )
+
+            cursor_externo = cursor is not None
+            if cursor is None:
+                with get_db_connection() as conn:
+                    cursor = conn.cursor()
+                    dados = salvar_os_completa(
+                        self.num_oc,
+                        self.txt_cliente.get().strip().upper(),
+                        self._normalizar_telefone_whatsapp(self.txt_fone.get()),
+                        self.txt_end_cliente.get().strip(),
+                        list(self.os_equipamentos),
+                        status=status,
+                        forma_pagamento=forma_pagamento,
+                        metodo_pagamento=metodo_pagamento,
+                        on_save_callback=None,
+                        pagamentos=pagamentos_recebidos,
+                        sinal_efetivo=sinal_efetivo,
+                        operation_id=operation_id,
+                        recalcular_saldo=bool(getattr(self, "_reabertura_em_andamento", False)),
+                        cursor=cursor,
+                    )
+                    _registrar_ciclo_emissao(cursor, dados)
+                    conn.commit()
+            else:
+                dados = salvar_os_completa(
+                    self.num_oc,
+                    self.txt_cliente.get().strip().upper(),
+                    self._normalizar_telefone_whatsapp(self.txt_fone.get()),
+                    self.txt_end_cliente.get().strip(),
+                    list(self.os_equipamentos),
+                    status=status,
+                    forma_pagamento=forma_pagamento,
+                    metodo_pagamento=metodo_pagamento,
+                    on_save_callback=None,
+                    pagamentos=pagamentos_recebidos,
+                    sinal_efetivo=sinal_efetivo,
+                    operation_id=operation_id,
+                    recalcular_saldo=bool(getattr(self, "_reabertura_em_andamento", False)),
+                    cursor=cursor,
+                )
+                _registrar_ciclo_emissao(cursor, dados)
+            if getattr(self, "_reabertura_em_andamento", False):
+                self._reabertura_em_andamento = False
+            # Chama o callback do salvo somente quando esta tela gerencia a transacao.
+            # Com cursor externo (ex. clicar_reprovado), quem chama dispara o callback depois do commit.
+            if not cursor_externo and callable(self.on_save_callback):
+                self.on_save_callback()
             
             self.atualizar_identificacao_documento(dados["status"])
             duracao = time.perf_counter() - inicio_salvamento
@@ -1186,7 +1686,7 @@ class FrmOS(ctk.CTkToplevel):
             messagebox.showerror(t('msg_titulo_erro'), t('msg_erro_ao_salvar').format(erro=e))
             return None
 
-    def gerar_documento_pdf(self, tipo_documento=None, eh_os=False, forma_de_pagamento=None):
+    def gerar_documento_pdf(self, tipo_documento=None, eh_os=False, forma_de_pagamento=None, dados_os=None):
         """Wrapper para o gerador de PDF original. Mantém o layout Reportlab intacto."""
         if eh_os:
             tipo = "ORDEM DE SERVIÇO"
@@ -1216,7 +1716,7 @@ class FrmOS(ctk.CTkToplevel):
         if not caminho:
             return None
 
-        self.gerar_pdf_fiel(caminho, tipo_documento=tipo, condicao_pagamento=forma_de_pagamento)
+        self.gerar_pdf_fiel(caminho, tipo_documento=tipo, condicao_pagamento=forma_de_pagamento, dados_os=dados_os)
         try:
             enviar_arquivo_para_drive_usuario(caminho, pasta_remota="Oficina de Pesca - PDFs")
         except Exception:
@@ -1263,7 +1763,7 @@ class FrmOS(ctk.CTkToplevel):
 
     def _oferecer_envio_whatsapp(self, caminho_pdf, tipo_documento=None):
         tipo = tipo_documento or self.tipo_documento or "ORÇAMENTO"
-        if tipo != "ORÇAMENTO":
+        if tipo not in ("ORÇAMENTO", "ORDEM DE SERVIÇO"):
             return
 
         if not messagebox.askyesno(
@@ -1273,22 +1773,43 @@ class FrmOS(ctk.CTkToplevel):
         ):
             return
 
+        # Abre o documento PDF gerado para que o usuário possa anexá-lo manualmente
+        # à conversa do WhatsApp. Não tenta localizar o arquivo em pasta fixa.
+        try:
+            if os.path.exists(caminho_pdf):
+                if hasattr(os, "startfile"):
+                    os.startfile(caminho_pdf)  # type: ignore[attr-defined]
+                else:
+                    webbrowser.open(caminho_pdf)
+        except Exception:
+            pass
+
         cliente = self.txt_cliente.get().strip().upper() or "CLIENTE"
         telefone = self._normalizar_telefone_whatsapp(self.txt_fone.get())
         nome_pdf = os.path.basename(caminho_pdf)
         prazo = self.txt_prazo.get().strip() or "A combinar"
         valor_total = self.atualizar_total()
 
-        msg = (
-            f"Olá, Pescador {cliente}! Tudo bem?\n\n"
-            f"Seu orçamento nº {self.num_oc} já está pronto.\n"
-            f"Valor total: {formatar_monetario(valor_total)}\n"
-            f"Prazo estimado: {prazo}\n"
-            f"Arquivo PDF: {nome_pdf}\n\n"
-            f"{self.nome_oficina}\n"
-            f"Contato: {self.telefone_oficina}\n\n"
-            "Já abri o WhatsApp para envio. Basta anexar o PDF e enviar."
-        )
+        if tipo == "ORDEM DE SERVIÇO":
+            msg = (
+                f"Olá, pescador {cliente}! Tudo bem?\n\n"
+                f"Sua Ordem de Serviço nº {self.num_oc} já está pronta.\n"
+                f"Documento: {nome_pdf}\n\n"
+                f"{self.nome_oficina}\n"
+                f"Contato: {self.telefone_oficina}\n\n"
+                "Já abri o WhatsApp para envio. Basta anexar o PDF e enviar."
+            )
+        else:
+            msg = (
+                f"Olá, Pescador {cliente}! Tudo bem?\n\n"
+                f"Seu orçamento nº {self.num_oc} já está pronto.\n"
+                f"Valor total: {formatar_monetario(valor_total)}\n"
+                f"Prazo estimado: {prazo}\n"
+                f"Arquivo PDF: {nome_pdf}\n\n"
+                f"{self.nome_oficina}\n"
+                f"Contato: {self.telefone_oficina}\n\n"
+                "Já abri o WhatsApp para envio. Basta anexar o PDF e enviar."
+            )
         texto = quote(msg)
 
         if telefone:
@@ -1319,10 +1840,102 @@ class FrmOS(ctk.CTkToplevel):
         if copiar_link:
             try:
                 self.clipboard_clear()
-                self.clipboard_append(link)
+                self.clipboard_append(msg if tipo == "ORDEM DE SERVIÇO" else link)
                 messagebox.showinfo(t('msg_titulo_whatsapp'), t('msg_link_copiado'), parent=self)
             except Exception:
                 pass
+
+    def _enviar_email_orcamento(self, caminho_pdf=None):
+        """Abre o PDF gerado e o cliente de e-mail para anexo manual.
+
+        Não envia o e-mail automaticamente: apenas disponibiliza o PDF e
+        abre o cliente de e-mail para que o usuário anexe e envie.
+        """
+        tipo = self.tipo_documento or "ORÇAMENTO"
+        if tipo not in ("ORÇAMENTO", "ORDEM DE SERVIÇO"):
+            return
+
+        # Se não houver caminho informado, tenta usar o último PDF gerado.
+        if not caminho_pdf:
+            caminho_pdf = getattr(self, "_ultimo_caminho_pdf", None)
+
+        # Se ainda não houver PDF, gera um novo via fluxo de salvamento.
+        if not caminho_pdf:
+            caminho_pdf = self.gerar_documento_pdf(tipo_documento=tipo)
+            if not caminho_pdf:
+                return
+        else:
+            # Abre o documento existente para o usuário conferir antes de anexar.
+            try:
+                if os.path.exists(caminho_pdf):
+                    if hasattr(os, "startfile"):
+                        os.startfile(caminho_pdf)  # type: ignore[attr-defined]
+                    else:
+                        webbrowser.open(caminho_pdf)
+            except Exception:
+                pass
+
+        # Determina o destinatário: e-mail do cliente se disponível, senão pede ao usuário.
+        destinatario = ""
+        cliente_registro = getattr(self, "_cliente_os_registro", None) or {}
+        if isinstance(cliente_registro, dict):
+            destinatario = str(cliente_registro.get("email", "") or "").strip()
+        if not destinatario:
+            destinatario = simpledialog.askstring(
+                t('msg_titulo_email'),
+                t('msg_email_destinatario').format(cliente=self.txt_cliente.get().strip() or "CLIENTE"),
+                parent=self,
+            )
+            if not destinatario:
+                return
+
+        cliente = self.txt_cliente.get().strip().upper() or "CLIENTE"
+        telefone = self.txt_fone.get().strip()
+        prazo = self.txt_prazo.get().strip() or "A combinar"
+        valor_total = self.atualizar_total()
+
+        if tipo == "ORDEM DE SERVIÇO":
+            assunto = quote_plus(f"Ordem de Serviço nº {self.num_oc} - {cliente}")
+            corpo = (
+                f"Olá, {cliente}!\n\n"
+                f"Sua Ordem de Serviço nº {self.num_oc} já está pronta.\n\n"
+                f"Arquivo PDF: {os.path.basename(caminho_pdf)}\n\n"
+                f"Anexe o arquivo a esta mensagem e envie para o cliente.\n\n"
+                f"{self.nome_oficina}\n"
+                f"Contato: {self.telefone_oficina}"
+            )
+        else:
+            assunto = quote_plus(f"Orçamento nº {self.num_oc} - {cliente}")
+            corpo = (
+                f"Olá, {cliente}!\n\n"
+                f"Seu orçamento nº {self.num_oc} já está pronto.\n"
+                f"Valor total: {formatar_monetario(valor_total)}\n"
+                f"Prazo estimado: {prazo}\n\n"
+                f"Arquivo PDF: {os.path.basename(caminho_pdf)}\n\n"
+                f"Anexe o arquivo a esta mensagem e envie para o cliente.\n\n"
+                f"{self.nome_oficina}\n"
+                f"Contato: {self.telefone_oficina}"
+            )
+
+        link_mailto = f"mailto:{destinatario}?subject={assunto}&body={quote_plus(corpo)}"
+
+        try:
+            abriu = bool(webbrowser.open(link_mailto, new=2))
+            if abriu:
+                return
+        except Exception:
+            pass
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(link_mailto)  # type: ignore[attr-defined]
+                return
+        except Exception:
+            pass
+        messagebox.showinfo(
+            t('msg_titulo_email'),
+            t('msg_email_nao_aberto_manual').format(destinatario=destinatario),
+            parent=self,
+        )
 
     def setup_campos(self):
         """A escuta automática da área de transferência está desativada na DEV."""
@@ -1554,6 +2167,9 @@ class FrmOS(ctk.CTkToplevel):
             self.var_pagamento.set(forma_salva)
             self._atualizar_rotulo_botao_salvar()
             self.atualizar_total()
+            _atualizar_resumo = getattr(self, "_atualizar_resumo_recebimentos_form", None)
+            if callable(_atualizar_resumo):
+                _atualizar_resumo()
         except Exception as e:
             messagebox.showerror(t('msg_titulo_erro'), t('msg_erro_carregar_orcamento').format(erro=e))
 
@@ -2219,6 +2835,23 @@ class FrmOS(ctk.CTkToplevel):
             logger.exception("Erro ao atualizar total: %s", e)
             return 0
 
+    def _atualizar_resumo_recebimentos_form(self):
+        """Atualiza no formulário o total recebido e o saldo real (somente leitura)."""
+        lbl_recebido = getattr(self, "lbl_recebido_form", None)
+        lbl_saldo = getattr(self, "lbl_saldo_form", None)
+        if lbl_recebido is None or lbl_saldo is None:
+            return
+        try:
+            total = float(self._total_os_atual() or 0.0)
+            saldo = calcular_saldo_pendente_por_recebimentos(
+                getattr(self, "num_oc", 0), total
+            )
+            recebido = max(0.0, total - saldo)
+            lbl_recebido.configure(text=f"Recebido: {formatar_monetario(recebido)}")
+            lbl_saldo.configure(text=f"Saldo: {formatar_monetario(saldo)}")
+        except Exception:
+            logger.exception("Falha ao atualizar resumo de recebimentos do formulário.")
+
     def _baixar_estoque_aprovacao(self):
         """Baixa estoque dos produtos conforme itens aprovados na O.S."""
         try:
@@ -2315,43 +2948,76 @@ class FrmOS(ctk.CTkToplevel):
             "estado": "",
         }
 
-    def emitir_nota_fiscal(self):
-        itens = self._itens_para_emissao_fiscal()
-        cliente = self._cliente_para_emissao_fiscal()
-        faltantes = validar_pre_emissao_nota(
-            cliente=cliente,
-            itens=itens,
-            tipo_documento="nfse",
-        )
-        if faltantes:
-            mensagem = formatar_mensagem_bloqueio_emissao(faltantes, tipo_documento="nfse")
-            messagebox.showwarning(t('msg_titulo_os'), mensagem, parent=self)
-            return
+    def _construir_operacao_central_os(self) -> dict:
+        """Constrói o dicionário operacao_origem para a Central Única a partir dos dados da OS."""
+        # Itens
+        itens_raw = self._itens_para_emissao_fiscal()
+        itens = []
+        for item in itens_raw:
+            itens.append({
+                "descricao": str(item.get("nome_produto") or "Serviço"),
+                "quantidade": float(item.get("quantidade") or 1),
+                "unidade": "UN",
+                "valor_unitario": float(item.get("preco_unitario") or 0),
+                "tipo": "servico",
+            })
 
-        venda = {
-            "sale_id": int(self.num_oc or 0),
-            "date": datetime.now().strftime("%d/%m/%Y %H:%M"),
-            "total": float(self.atualizar_total() or 0.0),
+        # Cliente
+        cliente = self._cliente_para_emissao_fiscal()
+
+        # Estabelecimento ativo
+        venda_temp = {"sale_id": int(self.num_oc or 0)}
+        estab = _obter_estabelecimento_ativo_para_venda(venda_temp)
+        estab_id = estab.get("id", 1)
+
+        return {
+            "origem_tipo": "OS",
+            "origem_id": int(self.num_oc or 0),
+            "estabelecimento_id": estab_id,
+            "modalidade_fiscal": "nfse",
+            "cliente": cliente,
+            "itens": itens,
             "payment_method": str(self.var_pagamento.get() or "A DEFINIR"),
-            "items": itens,
-            "fiscal_tipo": "nfse",
         }
 
+    def emitir_nota_fiscal(self):
+        # Verificar modalidade de emissão configurada
+        modalidade_emissao = obter_modalidade_emissao()
+        
+        if modalidade_emissao == "portais":
+            # SEM CERTIFICADO DIGITAL - abre o portal oficial no navegador padrão do SO
+            abrir_portal_oficial(
+                "https://www.nfse.gov.br/EmissorNacional",
+                "Emissão NFS-e - Portal Oficial",
+                "• Acesse com seu gov.br (nível prata ou ouro)\n"
+                "• Preencha os dados da prestação de serviço\n"
+                "• Transmita diretamente para a Prefeitura\n\n"
+                "Esta modalidade não utiliza ACBr nem a Central de Notas Fiscais.\n"
+                "A disponibilidade do acesso web depende da habilitação do seu CNPJ junto à Prefeitura.",
+            )
+            return
+        
+        # COM CERTIFICADO DIGITAL - Verificar licença antes de usar ACBr/Central
         try:
-            retorno = tentar_enviar_venda(venda)
-            if bool(retorno and retorno.get("ok")):
-                messagebox.showinfo(t('msg_titulo_os'), t('msg_nfse_emitida_sucesso'), parent=self)
-            else:
-                msg = str((retorno or {}).get("mensagem") or "")
-                motivo = str((retorno or {}).get("motivo") or "retorno_fiscal_indisponivel")
-                corpo = msg or t('msg_envio_acbr_nao_concluido').format(motivo=motivo)
-                messagebox.showwarning(
-                    t('msg_titulo_os'),
-                    corpo,
-                    parent=self,
-                )
+            from core.logistica.acesso import exigir_licenca_fiscal, LicencaFiscalInativa
+            exigir_licenca_fiscal()
+        except LicencaFiscalInativa as exc:
+            from tkinter import messagebox
+            messagebox.showwarning("RECURSO BLOQUEADO", str(exc), parent=self)
+            return
         except Exception as e:
-            messagebox.showerror(t('msg_titulo_os'), t('msg_erro_emitir_nota').format(erro=e), parent=self)
+            from tkinter import messagebox
+            messagebox.showerror("Erro de Licença", f"Erro ao verificar licença: {e}", parent=self)
+            return
+        
+        # Construir dados da operação para a Central Única
+        operacao = self._construir_operacao_central_os()
+
+        # Abrir Central Única com os dados da operação
+        # A Central fará a validação e mostrará pendências na área de preparação
+        central = abrir_central_notas_fiscais(self, getattr(self, 'usuario', ''), getattr(self, 'role', 'ADMIN'), operacao)
+        if central:
+            central.focus_force()
 
     def consultar_nota_fiscal(self):
         referencia = str(int(self.num_oc or 0))
@@ -2401,6 +3067,26 @@ class FrmOS(ctk.CTkToplevel):
 
     def _preencher_cliente(self, dados_cliente):
         nome, telefone, rua, numero, bairro, cidade, estado = dados_cliente
+        self._cliente_os_registro = {
+            "nome": str(nome or ""),
+            "telefone": str(telefone or ""),
+            "rua": str(rua or ""),
+            "numero": str(numero or ""),
+            "bairro": str(bairro or ""),
+            "cidade": str(cidade or ""),
+            "estado": str(estado or ""),
+        }
+        self._cliente_os_id = None
+        try:
+            cli = obter_cliente_por_nome_telefone(
+                str(nome or "").strip().upper(),
+                str(telefone or "").strip(),
+            )
+            if cli:
+                self._cliente_os_registro = dict(cli)
+                self._cliente_os_id = _id_cliente_do_retorno(cli)
+        except Exception:
+            pass
         self.txt_cliente.delete(0, 'end')
         self.txt_cliente.insert(0, str(nome or ""))
         self.txt_fone.delete(0, 'end')
@@ -2427,6 +3113,8 @@ class FrmOS(ctk.CTkToplevel):
                 pass
 
     def limpar_formulario_orcamento(self):
+        self._cliente_os_id = None
+        self._cliente_os_registro = {}
         self.txt_cliente.delete(0, 'end')
         self.txt_fone.delete(0, 'end')
         self.txt_end_cliente.delete(0, 'end')
@@ -2690,22 +3378,45 @@ class FrmOS(ctk.CTkToplevel):
     def preencher_cliente_da_consulta(self, cliente):
         if not isinstance(cliente, dict):
             return
+        self._cliente_os_registro = dict(cliente)
+        self._cliente_os_id = _id_cliente_do_retorno(cliente)
         self.txt_cliente.delete(0, 'end')
         self.txt_fone.delete(0, 'end')
         self.txt_end_cliente.delete(0, 'end')
         self._reaplicar_placeholders_orcamento()
-        self.txt_cliente.insert(0, str(cliente.get("nome", "")))
-        self.txt_fone.insert(0, str(cliente.get("whatsapp", "")))
-        self.txt_end_cliente.insert(0, str(cliente.get("endereco", "")).upper())
+        self.txt_cliente.insert(0, _nome_cliente_do_retorno(cliente))
+        self.txt_fone.insert(0, str(cliente.get("whatsapp") or cliente.get("telefone") or ""))
+        endereco = str(cliente.get("endereco") or "").strip()
+        if not endereco and cliente.get("rua"):
+            endereco = (
+                f"{cliente.get('rua') or ''}, {cliente.get('numero') or ''} - "
+                f"{cliente.get('bairro') or ''} - {cliente.get('cidade') or ''}/{cliente.get('estado') or ''}"
+            )
+        self.txt_end_cliente.insert(0, endereco.upper())
         self.txt_equip.focus_set()
 
     def _abrir_cadastro_cliente(self, nome):
         from clientes import FrmClientes
 
-        def apos_salvar(nome_salvo):
+        def apos_salvar(retorno):
+            nome_salvo = _nome_cliente_do_retorno(retorno)
+            if isinstance(retorno, dict):
+                self._cliente_os_registro = dict(retorno)
+                self._cliente_os_id = _id_cliente_do_retorno(retorno)
             self.txt_cliente.delete(0, 'end')
             self.txt_cliente.insert(0, nome_salvo)
             self.buscar_cliente(abrir_cadastro=False)
+            if getattr(self, "_cliente_os_id", None) is None and nome_salvo:
+                try:
+                    cli = obter_cliente_por_nome_telefone(
+                        nome_salvo.strip().upper(),
+                        self.txt_fone.get().strip(),
+                    )
+                    if cli:
+                        self._cliente_os_registro = dict(cli)
+                        self._cliente_os_id = _id_cliente_do_retorno(cli)
+                except Exception:
+                    pass
 
         janela = FrmClientes(self, nome_inicial=nome, ao_salvar=apos_salvar)
         janela.focus_force()
@@ -3305,6 +4016,958 @@ class FrmOS(ctk.CTkToplevel):
             self._atualizar_status_busca_diagrama("O navegador padrão não confirmou a abertura do endereço.", cor="#e67e22")
             return False
         return True
+
+    @staticmethod
+    def _abrir_url_logistica(_self, url: str, parent=None) -> bool:
+        """Abre URL de rastreio da logística apenas com licença ativa."""
+        from core.logistica.acesso import logistica_liberada, MENSAGEM_LICENCA_INATIVA
+
+        if not logistica_liberada():
+            messagebox.showwarning("Licença", MENSAGEM_LICENCA_INATIVA)
+            return False
+        try:
+            return bool(webbrowser.open(str(url)))
+        except Exception:
+            logger.exception("Falha ao abrir URL de logística: %s", url)
+            return False
+
+    def _cancelar_reserva_logistica(
+        self,
+        cancelar_reserva_pendente_os,
+        os_id,
+        role,
+        operation_id,
+        parent=None,
+    ):
+        from core.logistica.acesso import LicencaLogisticaInativa
+
+        try:
+            cancelar_reserva_pendente_os(
+                os_id,
+                role,
+                operation_id,
+                confirmado_sem_contratacao_externa=True,
+            )
+            return True
+        except LicencaLogisticaInativa as exc:
+            messagebox.showwarning(
+                "FRS Logística", str(exc), parent=parent or self
+            )
+            return False
+
+    def _abrir_logistica_compartilhada(self):
+        """Abre a tela unificada FrmLogistica já vinculada a esta O.S."""
+        from core.logistica.acesso import pode_abrir_interface_logistica
+        from core.logistica.ui import ContextoLogistica, FrmLogistica
+
+        role = str(
+            getattr(self.master, "role", getattr(self, "role", "")) or ""
+        ).strip().upper()
+        if not pode_abrir_interface_logistica(role):
+            messagebox.showwarning(
+                "FRS Logística",
+                "A licença de logística não está ativa para esta instalação.",
+                parent=self,
+            )
+            return
+        if not getattr(self, "_orcamento_em_edicao", False):
+            messagebox.showwarning(
+                "FRS Logística",
+                "Salve a entrada antes de abrir a logística compartilhada.",
+                parent=self,
+            )
+            return
+        _nome = ""
+        try:
+            _nome = self.txt_cliente.get().strip()
+        except Exception:
+            _nome = ""
+        contexto = ContextoLogistica.da_os(
+            self.num_oc,
+            cliente={
+                "id": getattr(self, "_cliente_os_id", None),
+                "cliente_id": getattr(self, "_cliente_os_id", None),
+                "nome": _nome,
+            },
+        )
+        FrmLogistica(self, contexto)
+
+    def _abrir_frete_os(self):
+        from core.logistica.os_integration import (
+            ErroLogisticaOS,
+            OperacaoPendenteConciliacao,
+            cancelar_reserva_pendente_os,
+            conciliar_contratacao_os,
+            consultar_rastreamento_os,
+            contratar_frete_os,
+            cotar_fretes_os,
+            obter_estado_logistica_os,
+        )
+        from core.logistica.acesso import (
+            LicencaLogisticaInativa,
+            MENSAGEM_LICENCA_INATIVA,
+        )
+        from core.logistica.service import OPERACAO_PENDENTE_CONCILIACAO
+
+        if self._logistica_os_em_andamento:
+            messagebox.showwarning(
+                "FRS Logística",
+                "Já existe uma operação de logística em andamento.",
+                parent=self,
+            )
+            return
+
+        role = str(
+            getattr(self.master, "role", getattr(self, "role", "")) or ""
+        ).strip().upper()
+        try:
+            estado = obter_estado_logistica_os(
+                self.num_oc, role, somente_visual=True
+            )
+        except LicencaLogisticaInativa:
+            messagebox.showwarning(
+                "FRS Logística",
+                MENSAGEM_LICENCA_INATIVA,
+                parent=self,
+            )
+            return
+        except ErroLogisticaOS as exc:
+            messagebox.showwarning("FRS Logística", str(exc), parent=self)
+            return
+        except PermissionError as exc:
+            if str(exc) == MENSAGEM_LICENCA_INATIVA:
+                messagebox.showwarning(
+                    "FRS Logística",
+                    MENSAGEM_LICENCA_INATIVA,
+                    parent=self,
+                )
+                return
+            logger.exception(
+                "Bloqueio técnico ao preparar logística visual da O.S. %s: %s",
+                self.num_oc,
+                exc,
+            )
+            messagebox.showerror(
+                "FRS Logística",
+                (
+                    "Ocorreu um bloqueio técnico durante a preparação da "
+                    f"interface logística: {exc}"
+                ),
+                parent=self,
+            )
+            return
+        except Exception as exc:
+            logger.exception("Falha ao consultar logística da O.S. %s.", self.num_oc)
+            messagebox.showerror(
+                "FRS Logística",
+                f"Não foi possível consultar a logística da O.S.: {exc}",
+                parent=self,
+            )
+            return
+        self._logistica_revision = str(estado.get("logistica_revision") or "")
+        if len(estado.get("equipamentos") or []) == len(self.os_equipamentos):
+            for equipamento_ui, equipamento_db in zip(
+                self.os_equipamentos, estado["equipamentos"]
+            ):
+                equipamento_ui["equipamento_id"] = str(
+                    equipamento_db.get("equipamento_id") or ""
+                ) or str(equipamento_ui.get("equipamento_id") or "")
+
+        from core.logistica.service import (
+            OPERACAO_CANCELADO,
+            OPERACAO_FALHA,
+            OPERACAO_VINCULADO,
+        )
+
+        recuperavel = next(
+            (
+                operacao
+                for operacao in estado["operacoes"]
+                if str(operacao.get("state") or "").upper()
+                not in (OPERACAO_FALHA, OPERACAO_CANCELADO, OPERACAO_VINCULADO)
+            ),
+            None,
+        )
+        if not self._orcamento_em_edicao:
+            messagebox.showwarning(
+                "FRS Logística",
+                (
+                    "Esta entrada ainda não possui uma O.S. definitiva na janela atual. "
+                    "Salve a entrada antes de cotar ou contratar o frete."
+                ),
+                parent=self,
+            )
+            return
+        if estado.get("arquivada") and not recuperavel and not estado["envios"]:
+            messagebox.showwarning(
+                "FRS Logística",
+                "A O.S. está arquivada e não aceita nova contratação.",
+                parent=self,
+            )
+            return
+
+        if estado["envios"] or recuperavel:
+            self._mostrar_envio_logistica_os(
+                estado,
+                role,
+                consultar_rastreamento_os,
+                conciliar_contratacao_os,
+                cancelar_reserva_pendente_os,
+            )
+            return
+
+        if len(estado["equipamentos"]) > 1 and self.indice_equipamento_ativo is None:
+            messagebox.showwarning(
+                "FRS Logística",
+                "Selecione explicitamente o equipamento que receberá o valor do frete.",
+                parent=self,
+            )
+            return
+        indice_equipamento = self.indice_equipamento_ativo
+        if indice_equipamento is None:
+            indice_equipamento = 0
+        if indice_equipamento < 0 or indice_equipamento >= len(estado["equipamentos"]):
+            messagebox.showwarning(
+                "FRS Logística",
+                "Selecione um equipamento válido antes de contratar o frete.",
+                parent=self,
+            )
+            return
+        equipamento_ref = f"equip-{indice_equipamento}"
+        equipamento = estado["equipamentos"][indice_equipamento]
+
+        win = ctk.CTkToplevel(self)
+        win.title(f"FRS Logística - O.S. {estado['os_id']}")
+        win.geometry("660x640")
+        win.grab_set()
+        win.focus_force()
+
+        ctk.CTkLabel(
+            win,
+            text=f"O.S. {estado['os_id']} • Equipamento: {equipamento.get('equipamento', '')}",
+            font=("Arial", 13, "bold"),
+        ).pack(anchor="w", padx=14, pady=(12, 4))
+        ctk.CTkLabel(
+            win,
+            text="Modalidade: TRANSPORTADORA (o frete será contabilizado apenas neste equipamento)",
+            text_color="#bdc3c7",
+            wraplength=620,
+            justify="left",
+        ).pack(anchor="w", padx=14, pady=(0, 8))
+
+        campos = ctk.CTkFrame(win)
+        campos.pack(fill="x", padx=14, pady=4)
+        campos.grid_columnconfigure((0, 1), weight=1)
+        ctk.CTkLabel(campos, text="CEP de origem").grid(
+            row=0, column=0, padx=8, pady=(8, 2), sticky="w"
+        )
+        ctk.CTkLabel(campos, text="CEP de destino").grid(
+            row=0, column=1, padx=8, pady=(8, 2), sticky="w"
+        )
+        ent_origem = ctk.CTkEntry(campos)
+        ent_destino = ctk.CTkEntry(campos)
+        ent_origem.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
+        ent_destino.grid(row=1, column=1, padx=8, pady=(0, 8), sticky="ew")
+        origem_match = re.search(
+            r"\b(\d{5}-?\d{3})\b", str(self.endereco_oficina or "")
+        )
+        destino_match = re.search(
+            r"\b(\d{5}-?\d{3})\b",
+            str(estado.get("cliente_endereco") or ""),
+        )
+        if origem_match:
+            ent_origem.insert(0, origem_match.group(1))
+        if destino_match:
+            ent_destino.insert(0, destino_match.group(1))
+
+        ctk.CTkLabel(
+            campos, text="Peso (kg)"
+        ).grid(row=2, column=0, padx=8, pady=(2, 2), sticky="w")
+        ctk.CTkLabel(
+            campos, text="Altura × Largura × Comprimento (cm)"
+        ).grid(row=2, column=1, padx=8, pady=(2, 2), sticky="w")
+        ent_peso = ctk.CTkEntry(campos, placeholder_text="0.3")
+        ent_dimensoes = ctk.CTkEntry(campos, placeholder_text="10 x 20 x 30")
+        ent_peso.grid(row=3, column=0, padx=8, pady=(0, 8), sticky="ew")
+        ent_dimensoes.grid(row=3, column=1, padx=8, pady=(0, 8), sticky="ew")
+
+        ctk.CTkLabel(
+            win, text="Opções de frete", font=("Arial", 12, "bold")
+        ).pack(anchor="w", padx=14, pady=(8, 4))
+        tree = ttk.Treeview(
+            win,
+            columns=("provider", "transportadora", "servico", "valor", "prazo"),
+            show="headings",
+            height=7,
+        )
+        for coluna, titulo, largura in (
+            ("provider", "Provedor", 95),
+            ("transportadora", "Transportadora", 130),
+            ("servico", "Serviço", 150),
+            ("valor", "Custo estimado", 95),
+            ("prazo", "Prazo", 70),
+        ):
+            tree.heading(coluna, text=titulo)
+            tree.column(coluna, width=largura)
+        tree.pack(fill="both", expand=True, padx=14, pady=4)
+        estado_modal = {"cotacoes": [], "ocupado": False}
+
+        ctk.CTkLabel(win, text="Valor a cobrar do cliente").pack(
+            anchor="w", padx=14, pady=(6, 2)
+        )
+        ent_valor = ctk.CTkEntry(win)
+        ent_valor.pack(fill="x", padx=14, pady=(0, 6))
+
+        def fechar():
+            if estado_modal["ocupado"]:
+                messagebox.showwarning(
+                    "FRS Logística",
+                    "Aguarde a conclusão da operação externa.",
+                    parent=win,
+                )
+                return
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        def ler_volumes():
+            try:
+                partes = [
+                    parte.strip().replace(",", ".")
+                    for parte in ent_dimensoes.get().lower().split("x")
+                ]
+                if len(partes) != 3:
+                    raise ValueError
+                return [
+                    {
+                        "peso_kg": float(str(ent_peso.get()).replace(",", ".")),
+                        "altura_cm": float(partes[0]),
+                        "largura_cm": float(partes[1]),
+                        "comprimento_cm": float(partes[2]),
+                    }
+                ]
+            except (TypeError, ValueError):
+                raise ErroLogisticaOS(
+                    "Informe peso e dimensões válidas, por exemplo 0,3 e 10 x 20 x 30."
+                )
+
+        def cotar():
+            if estado_modal["ocupado"]:
+                return
+            try:
+                volumes = ler_volumes()
+                cotacoes = cotar_fretes_os(
+                    estado["os_id"],
+                    role,
+                    equipamento_ref,
+                    {
+                        "origem_cep": ent_origem.get().strip(),
+                        "destino_cep": ent_destino.get().strip(),
+                        "volumes": volumes,
+                        "valor_segurado": 0,
+                    },
+                )
+            except LicencaLogisticaInativa as exc:
+                messagebox.showwarning("FRS Logística", str(exc), parent=win)
+                return
+            except Exception as exc:
+                messagebox.showerror(
+                    "FRS Logística", f"Falha ao cotar frete: {exc}", parent=win
+                )
+                return
+            estado_modal["cotacoes"] = cotacoes
+            tree.delete(*tree.get_children())
+            for indice, cotacao in enumerate(cotacoes):
+                tree.insert(
+                    "",
+                    "end",
+                    iid=str(indice),
+                    values=(
+                        cotacao.get("provider"),
+                        cotacao.get("transportadora"),
+                        cotacao.get("servico"),
+                        f"R$ {float(cotacao.get('valor_cotado') or 0):.2f}",
+                        cotacao.get("prazo_dias"),
+                    ),
+                )
+            if cotacoes:
+                ent_valor.delete(0, "end")
+                ent_valor.insert(
+                    0, f"{float(cotacoes[0].get('valor_cotado') or 0):.2f}"
+                )
+                tree.selection_set("0")
+                tree.focus("0")
+
+        def contratar():
+            selecao = tree.selection()
+            if not selecao:
+                messagebox.showwarning(
+                    "FRS Logística", "Selecione uma cotação.", parent=win
+                )
+                return
+            try:
+                volumes = ler_volumes()
+                cotacao = estado_modal["cotacoes"][int(selecao[0])]
+                valor = float(
+                    ent_valor.get().replace(",", ".")
+                    or cotacao.get("valor_cotado")
+                    or 0
+                )
+            except (ErroLogisticaOS, IndexError, TypeError, ValueError) as exc:
+                messagebox.showwarning(
+                    "FRS Logística",
+                    str(exc) or "Confirme os dados do frete.",
+                    parent=win,
+                )
+                return
+            confirmado = messagebox.askyesno(
+                "Confirmar contratação",
+                (
+                    f"Contratar a O.S. {estado['os_id']}?\n\n"
+                    f"Provedor: {cotacao.get('provider')}\n"
+                    f"Transportadora: {cotacao.get('transportadora')}\n"
+                    f"Serviço: {cotacao.get('servico')}\n"
+                    f"Valor do provedor: R$ {float(cotacao.get('valor_cotado') or 0):.2f}\n"
+                    f"Valor do cliente: R$ {valor:.2f}\n\n"
+                    "A contratação externa pode gerar cobrança. Confirma?"
+                ),
+                parent=win,
+            )
+            if not confirmado:
+                return
+            estado_modal["ocupado"] = True
+            self._logistica_os_em_andamento = True
+            btn_contratar.configure(state="disabled", text="CONTRATANDO...")
+            btn_cotar.configure(state="disabled")
+            try:
+                destinatario = {
+                    "name": str(estado["os"].get("cliente") or "Cliente"),
+                    "postal_code": ent_destino.get().strip(),
+                }
+                resultado = contratar_frete_os(
+                    estado["os_id"],
+                    role,
+                    equipamento_ref,
+                    cotacao,
+                    {
+                        "volumes": volumes,
+                        "remetente": {
+                            "name": str(self.nome_oficina or "Oficina"),
+                            "postal_code": ent_origem.get().strip(),
+                        },
+                        "destinatario": destinatario,
+                        "valor_segurado": 0,
+                    },
+                    valor,
+                )
+                self.ent_frete.delete(0, "end")
+                self.ent_frete.insert(0, f"{valor:.2f}")
+                if (
+                    self.indice_equipamento_ativo is not None
+                    and 0 <= self.indice_equipamento_ativo < len(self.os_equipamentos)
+                ):
+                    equipamento_ui = self.os_equipamentos[
+                        self.indice_equipamento_ativo
+                    ]
+                    equipamento_ui["frete"] = float(valor)
+                    equipamento_ui["logistica_envio_id"] = resultado["id"]
+                    equipamento_ui["logistica_operation_id"] = resultado[
+                        "operation_id"
+                    ]
+                    equipamento_ui["logistica_cotacao"] = cotacao
+                    estado_custo = str(
+                        resultado.get("custo_confirmado_estado")
+                        or "NAO_INFORMADO"
+                    ).upper()
+                    equipamento_ui["logistica_custo_estimado"] = float(
+                        resultado.get("custo_estimado")
+                        or cotacao.get("valor_cotado")
+                        or 0
+                    )
+                    equipamento_ui["logistica_custo_contratado"] = (
+                        float(resultado.get("custo_real_transportadora") or 0)
+                        if estado_custo == "CONFIRMADO"
+                        else 0.0
+                    )
+                    equipamento_ui["logistica_custo_estado"] = estado_custo
+                    equipamento_ui["logistica_valor_repassado"] = float(valor)
+                self._logistica_revision = str(
+                    resultado.get("logistica_revision") or ""
+                )
+                estado_custo = str(
+                    resultado.get("custo_confirmado_estado") or "NAO_INFORMADO"
+                )
+                self.atualizar_total()
+                win.destroy()
+                messagebox.showinfo(
+                    "FRS Logística",
+                    (
+                        f"Frete contratado e vinculado à O.S. {estado['os_id']}.\n"
+                        f"Envio: {resultado['id']}\n"
+                        f"Rastreio: {resultado.get('codigo_rastreio') or 'ainda indisponível'}\n"
+                        f"Custo: {'confirmado' if estado_custo == 'CONFIRMADO' else 'estimado; sem confirmação do provedor'}"
+                    ),
+                    parent=self,
+                )
+            except OperacaoPendenteConciliacao as exc:
+                win.destroy()
+                messagebox.showwarning(
+                    "FRS Logística",
+                    f"{exc}\n\nOperação: {exc.operation_id}",
+                    parent=self,
+                )
+            except LicencaLogisticaInativa as exc:
+                messagebox.showwarning("FRS Logística", str(exc), parent=win)
+            except PermissionError as exc:
+                messagebox.showwarning("FRS Logística", str(exc), parent=win)
+            except Exception as exc:
+                logger.exception(
+                    "Falha ao contratar frete da O.S. %s.", estado["os_id"]
+                )
+                messagebox.showerror(
+                    "FRS Logística",
+                    f"Contratação não confirmada: {exc}",
+                    parent=win,
+                )
+            finally:
+                estado_modal["ocupado"] = False
+                self._logistica_os_em_andamento = False
+                try:
+                    btn_contratar.configure(state="normal", text="CONTRATAR")
+                    btn_cotar.configure(state="normal")
+                except Exception:
+                    pass
+
+        botoes = ctk.CTkFrame(win, fg_color="transparent")
+        botoes.pack(fill="x", padx=14, pady=(6, 12))
+        btn_cotar = ctk.CTkButton(
+            botoes,
+            text="COTAR",
+            fg_color="#2980b9",
+            command=cotar,
+        )
+        btn_cotar.pack(side="left", padx=(0, 8))
+        btn_contratar = ctk.CTkButton(
+            botoes,
+            text="CONTRATAR",
+            fg_color="#27ae60",
+            command=contratar,
+        )
+        btn_contratar.pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            botoes,
+            text="CANCELAR",
+            fg_color="#7f8c8d",
+            command=fechar,
+        ).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", fechar)
+
+    def _mostrar_envio_logistica_os(
+        self,
+        estado,
+        role,
+        consultar_rastreamento_os,
+        conciliar_contratacao_os,
+        cancelar_reserva_pendente_os,
+    ):
+        from core.logistica.service import OPERACAO_PENDENTE_CONCILIACAO
+
+        envio = estado["envios"][0] if estado["envios"] else None
+        operacao = next(
+            (
+                item
+                for item in estado["operacoes"]
+                if str(item.get("state") or "").upper()
+                not in ("FALHA", "CANCELADO", "VINCULADO")
+            ),
+            None,
+        )
+        win = ctk.CTkToplevel(self)
+        win.title(f"Logística da O.S. {estado['os_id']}")
+        win.geometry("580x320")
+        win.grab_set()
+        if envio:
+            texto = (
+                f"O.S. {estado['os_id']} já possui envio vinculado.\n\n"
+                f"Envio local: {envio.get('id')}\n"
+                f"Provedor: {envio.get('provider')}\n"
+                f"Transportadora: {envio.get('transportadora')}\n"
+                f"Serviço: {envio.get('servico')}\n"
+                f"Valor cobrado do cliente: R$ {float(envio.get('valor_cobrado_cliente') or envio.get('valor_frete') or 0):.2f}\n"
+                f"Custo do provedor: R$ {float(envio.get('custo_real_transportadora') or 0):.2f} "
+                f"({envio.get('custo_confirmado_estado') or 'NÃO INFORMADO'})\n"
+                f"Custo estimado: R$ {float(envio.get('custo_estimado') or envio.get('valor_cotado') or 0):.2f}\n"
+                f"Situação: {envio.get('status_envio')}\n"
+                f"Rastreio: {envio.get('codigo_rastreio') or 'indisponível'}"
+            )
+        else:
+            texto = (
+                f"A contratação da O.S. {estado['os_id']} está pendente de conciliação.\n\n"
+                "Não será criada nova cobrança ou etiqueta. Informe o identificador "
+                "externo confirmado no painel do provedor para concluir o vínculo local."
+            )
+        lbl = ctk.CTkLabel(
+            win,
+            text=texto,
+            justify="left",
+            anchor="w",
+            wraplength=540,
+            font=("Arial", 12),
+        )
+        lbl.pack(fill="x", padx=18, pady=18)
+
+        def rastrear():
+            if not envio:
+                return
+            try:
+                self._logistica_os_em_andamento = True
+                resultado = consultar_rastreamento_os(
+                    estado["os_id"], role, int(envio["id"])
+                )
+                messagebox.showinfo(
+                    "Rastreamento",
+                    (
+                        f"Situação: {resultado.get('status')}\n"
+                        f"Código: {resultado.get('codigo_rastreio') or 'indisponível'}"
+                    ),
+                    parent=win,
+                )
+            except LicencaLogisticaInativa as exc:
+                messagebox.showwarning("FRS Logística", str(exc), parent=win)
+                return
+            except Exception as exc:
+                messagebox.showerror(
+                    "Rastreamento",
+                    f"Não foi possível consultar o rastreamento: {exc}",
+                    parent=win,
+                )
+            finally:
+                self._logistica_os_em_andamento = False
+
+        def conciliar():
+            if not operacao:
+                return
+            provider_id = simpledialog.askstring(
+                "Conciliar contratação",
+                "Identificador da operação/etiqueta confirmado no painel do provedor:",
+                parent=win,
+            )
+            if not provider_id:
+                return
+            justificativa = simpledialog.askstring(
+                "Conciliar contratação",
+                "Justificativa da confirmação no provedor:",
+                parent=win,
+            )
+            if not str(justificativa or "").strip():
+                messagebox.showwarning(
+                    "FRS Logística",
+                    "Informe a justificativa da conciliação.",
+                    parent=win,
+                )
+                return
+            if not messagebox.askyesno(
+                "Confirmar conciliação",
+                "A operação NÃO será contratada novamente. "
+                "Deseja apenas consultar e vincular essa identificação externa?",
+                parent=win,
+            ):
+                return
+            try:
+                self._logistica_os_em_andamento = True
+                resultado = conciliar_contratacao_os(
+                    estado["os_id"],
+                    role,
+                    str(operacao.get("operation_id") or ""),
+                    provider_id,
+                    confirmado_por=str(
+                        getattr(self.master, "usuario", "") or ""
+                    ).strip(),
+                    justificativa=str(justificativa or "").strip(),
+                )
+                financeiro_atualizado = resultado.get(
+                    "financeiro_atualizado", True
+                )
+                if financeiro_atualizado:
+                    self.ent_frete.delete(0, "end")
+                    self.ent_frete.insert(
+                        0,
+                        f"{float(resultado.get('valor_cobrado_cliente') or 0):.2f}",
+                    )
+                    self.carregar_dados_orcamento(estado["os_id"])
+                win.destroy()
+                complemento = (
+                    "O envio externo foi registrado, mas a O.S. arquivada não "
+                    "teve seu valor financeiro alterado."
+                    if not financeiro_atualizado
+                    else "Operação conciliada e valor financeiro atualizado."
+                )
+                messagebox.showinfo(
+                    "FRS Logística",
+                    f"Envio #{resultado['id']} registrado.\n{complemento}",
+                    parent=self,
+                )
+            except LicencaLogisticaInativa as exc:
+                messagebox.showwarning("FRS Logística", str(exc), parent=win)
+                return
+            except Exception as exc:
+                messagebox.showerror(
+                    "FRS Logística",
+                    f"Não foi possível conciliar a operação: {exc}",
+                    parent=win,
+                )
+            finally:
+                self._logistica_os_em_andamento = False
+
+        def cancelar_reserva():
+            if not operacao:
+                return
+            if not messagebox.askyesno(
+                "Cancelar reserva local",
+                (
+                    "Só continue se você confirmou no painel do provedor que NÃO "
+                    "houve cobrança, carrinho, compra ou etiqueta.\n\n"
+                    "Cancelar uma operação externa existente pode causar duplicidade. "
+                    "Deseja cancelar apenas a reserva local?"
+                ),
+                parent=win,
+            ):
+                return
+            try:
+                cancelada = self._cancelar_reserva_logistica(
+                    cancelar_reserva_pendente_os,
+                    estado["os_id"],
+                    role,
+                    str(operacao.get("operation_id") or ""),
+                    win,
+                )
+                if not cancelada:
+                    return
+                win.destroy()
+                messagebox.showinfo(
+                    "FRS Logística",
+                    "Reserva local cancelada. Nenhuma nova contratação foi realizada.",
+                    parent=self,
+                )
+            except LicencaLogisticaInativa as exc:
+                messagebox.showwarning("FRS Logística", str(exc), parent=win)
+                return
+            except Exception as exc:
+                messagebox.showerror(
+                    "FRS Logística",
+                    f"Não foi possível cancelar a reserva local: {exc}",
+                    parent=win,
+                )
+
+        botoes = ctk.CTkFrame(win, fg_color="transparent")
+        botoes.pack(fill="x", padx=18, pady=(0, 14))
+        if envio:
+            ctk.CTkButton(
+                botoes,
+                text="CONSULTAR RASTREAMENTO",
+                command=rastrear,
+                fg_color="#2980b9",
+            ).pack(side="left")
+            url = str(envio.get("tracking_url") or envio.get("label_url") or "").strip()
+            if url:
+                ctk.CTkButton(
+                    botoes,
+                    text="ABRIR ETIQUETA/URL",
+                    command=lambda: self._abrir_url_logistica(url, win),
+                    fg_color="#8b5cf6",
+                ).pack(side="left", padx=8)
+        elif operacao:
+            ctk.CTkButton(
+                botoes,
+                text="CONCILIAR OPERAÇÃO",
+                command=conciliar,
+                fg_color="#d97706",
+            ).pack(side="left")
+            ctk.CTkButton(
+                botoes,
+                text="CANCELAR RESERVA",
+                command=cancelar_reserva,
+                fg_color="#c0392b",
+            ).pack(side="left", padx=8)
+        ctk.CTkButton(
+            botoes,
+            text="FECHAR",
+            command=win.destroy,
+            fg_color="#7f8c8d",
+        ).pack(side="right")
+
+    def _cancelar_reserva_pendente_os(self):
+        from core.logistica.acesso import (
+            LicencaLogisticaInativa,
+            MENSAGEM_LICENCA_INATIVA,
+        )
+        from core.logistica.os_integration import (
+            ErroLogisticaOS,
+            cancelar_reserva_pendente_os,
+            obter_estado_logistica_os,
+        )
+        from core.logistica.service import (
+            OPERACAO_CANCELADO,
+            OPERACAO_FALHA,
+            OPERACAO_VINCULADO,
+        )
+
+        if not self._orcamento_em_edicao:
+            messagebox.showwarning(
+                "FRS Logística",
+                "Salve a entrada antes de cancelar uma reserva logística.",
+                parent=self,
+            )
+            return
+
+        role = str(
+            getattr(self.master, "role", getattr(self, "role", "")) or ""
+        ).strip().upper()
+        try:
+            estado = obter_estado_logistica_os(self.num_oc, role)
+        except LicencaLogisticaInativa as exc:
+            messagebox.showwarning("FRS Logística", str(exc), parent=self)
+            return
+        except PermissionError:
+            messagebox.showwarning(
+                "FRS Logística", MENSAGEM_LICENCA_INATIVA, parent=self
+            )
+            return
+        except ErroLogisticaOS as exc:
+            messagebox.showwarning("FRS Logística", str(exc), parent=self)
+            return
+        except Exception as exc:
+            logger.exception("Falha ao consultar logística da O.S. %s.", self.num_oc)
+            messagebox.showerror(
+                "FRS Logística",
+                f"Não foi possível consultar a logística da O.S.: {exc}",
+                parent=self,
+            )
+            return
+
+        operacao = next(
+            (
+                item
+                for item in estado.get("operacoes", [])
+                if str(item.get("state") or "").upper()
+                not in (OPERACAO_FALHA, OPERACAO_CANCELADO, OPERACAO_VINCULADO)
+            ),
+            None,
+        )
+        if estado.get("envios"):
+            messagebox.showwarning(
+                "FRS Logística",
+                "A O.S. já possui envio vinculado. A reserva não pode ser cancelada localmente.",
+                parent=self,
+            )
+            return
+        if not operacao:
+            messagebox.showwarning(
+                "FRS Logística",
+                "Não existe reserva logística pendente para cancelar nesta O.S.",
+                parent=self,
+            )
+            return
+
+        if not messagebox.askyesno(
+            "Cancelar reserva local",
+            (
+                "Só continue se você confirmou no painel do provedor que NÃO "
+                "houve cobrança, carrinho, compra ou etiqueta.\n\n"
+                "Cancelar uma operação externa existente pode causar duplicidade. "
+                "Deseja cancelar apenas a reserva local?"
+            ),
+            parent=self,
+        ):
+            return
+
+        try:
+            cancelada = self._cancelar_reserva_logistica(
+                cancelar_reserva_pendente_os,
+                estado["os_id"],
+                role,
+                str(operacao.get("operation_id") or ""),
+                self,
+            )
+            if cancelada:
+                messagebox.showinfo(
+                    "FRS Logística",
+                    "Reserva local cancelada. Nenhuma nova contratação foi realizada.",
+                    parent=self,
+                )
+        except Exception as exc:
+            messagebox.showerror(
+                "FRS Logística",
+                f"Não foi possível cancelar a reserva local: {exc}",
+                parent=self,
+            )
+
+    def reabrir_os(self):
+        """Reabre uma O.S. existente para edição, preservando recebimentos anteriores.
+
+        Solicita o número da O.S., valida o status (somente APROVADO ou
+        EM ANDAMENTO) e carrega os dados com o mesmo identificador.
+        """
+        id_str = simpledialog.askstring(
+            "Reabrir O.S.",
+            "Informe o número da O.S.:",
+        )
+        if not id_str:
+            return
+
+        try:
+            os_id = int(id_str.strip())
+        except ValueError:
+            messagebox.showerror(
+                "Erro",
+                "Informe um número de O.S. válido.",
+            )
+            return
+
+        from core.os_repository import obter_status_os
+
+        status = obter_status_os(os_id)
+        if status is None:
+            messagebox.showerror(
+                "Erro",
+                f"O.S. {os_id} não encontrada.",
+            )
+            return
+
+        status_normalizado = " ".join(str(status).strip().upper().split())
+        if status_normalizado not in {"APROVADO", "EM ANDAMENTO"}:
+            messagebox.showerror(
+                "Erro",
+                (
+                    f"A O.S. {os_id} está EXCLUIDA e não pode ser reaberta."
+                    if status_normalizado == "EXCLUIDO"
+                    else "A O.S. só pode ser reaberta quando estiver APROVADO ou EM ANDAMENTO."
+                ),
+            )
+            return
+
+        resposta = messagebox.askyesno(
+            "Reabrir O.S.",
+            (
+                f"Reabrir a O.S. {os_id} (status atual: {status}) para edição?\n\n"
+                "Os recebimentos já registrados serão preservados."
+            ),
+        )
+        if not resposta:
+            return
+
+        self.num_oc = os_id
+        self.carregar_dados_orcamento(os_id)
+
+        # Marcar como reabertura para recalcular saldo no salvamento.
+        self._reabertura_em_andamento = True
+        self._atualizar_rotulo_botao_salvar()
+
+        messagebox.showinfo(
+            "Reabrir O.S.",
+            f"O.S. {os_id} reaberta para edição. Os recebimentos anteriores foram preservados.",
+        )
 
     def _processar_callbacks_busca_vista(self):
         if not self.winfo_exists():
@@ -4443,23 +6106,145 @@ class FrmOS(ctk.CTkToplevel):
         self.after(4000, lambda: self.winfo_exists() and self._atualizar_status_busca_diagrama(""))
 
     def aprovar_os(self, total, cliente):
-        """Sequência de Aprovação Sagrada: Salva -> PDF Original (Reportlab) -> Financeiro."""
+        """Sequência de Aprovação Sagrada: Salva -> Histórico -> Financeiro -> Commit -> PDF."""
         try:
-            escolha = self._selecionar_pagamento_simples(total)
+            confirmacao = self._dialogo_confirmacao_aprovacao()
+            if not confirmacao:
+                return
+            canal_aprovacao = str(confirmacao.get("canal") or "whatsapp")
+            tipo_intervalo = str(confirmacao.get("tipo_intervalo") or "6_meses")
+            manutencao_preventiva = self._montar_manutencao_preventiva(
+                canal=canal_aprovacao,
+                tipo_intervalo=tipo_intervalo,
+                meses=confirmacao.get("meses"),
+            )
+            saldo_devido = calcular_saldo_pendente_por_recebimentos(self.num_oc, total)
+            escolha = self._selecionar_pagamento_simples(total, saldo_devido=saldo_devido)
             if not escolha:
                 return
 
             forma_pagamento = self._normalizar_forma_pagamento(escolha.get("condicao"))
+            metodo_pagamento = str(escolha.get("metodo") or "PIX")
             self.var_pagamento.set(forma_pagamento)
-            dados_salvos = self.salvar_documento(
-                status='APROVADO',
-                forma_de_pagamento=forma_pagamento,
-                pagamentos_recebidos=escolha["pagamentos"],
-            )
-            if not dados_salvos:
-                return
-            self.gerar_documento_pdf(eh_os=True, forma_de_pagamento=forma_pagamento)
+            sinal_efetivo = None
+            operation_id_salvar = None
+            if forma_pagamento == "manual":
+                sinal_efetivo = sum(float(v) for _, v in (escolha.get("pagamentos") or []))
+                if sinal_efetivo <= 0 and getattr(self, "sinal_manual_val", 0.0) > 0:
+                    sinal_efetivo = float(self.sinal_manual_val)
+                operation_id_salvar = escolha.get("operation_id")
+
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                # Serializa escritores concorrentes: nenhuma outra aprovação
+                # pode verificar/inserir lançamentos desta O.S. em paralelo.
+                cursor.execute("BEGIN IMMEDIATE")
+                dados_salvos = self.salvar_documento(
+                    status='APROVADO',
+                    forma_de_pagamento=forma_pagamento,
+                    metodo_pagamento=metodo_pagamento,
+                    pagamentos_recebidos=escolha.get("pagamentos"),
+                    sinal_efetivo=sinal_efetivo,
+                    operation_id=operation_id_salvar,
+                    cursor=cursor,
+                )
+                if not dados_salvos:
+                    return
+                try:
+                    registrar_historico_os(
+                        os_id=int(self.num_oc),
+                        status_novo="APROVADO",
+                        acao="APROVACAO",
+                        usuario=getattr(self.master, "usuario", None),
+                        status_anterior=obter_status_anterior_os(int(self.num_oc)),
+                        detalhes=(
+                            "O.S. aprovada (canal: "
+                            f"{canal_aprovacao}; intervalo: {tipo_intervalo}; "
+                            f"data/hora: {(manutencao_preventiva.get('aprovacao') or {}).get('data_hora', '')})"
+                        ),
+                        manutencao_preventiva=json.dumps(manutencao_preventiva, ensure_ascii=False),
+                        cursor=cursor,
+                    )
+                    # Lançamento financeiro na mesma transação/cursor: se
+                    # falhar, o rollback desfaz aprovação, histórico e
+                    # lançamento juntos (nenhum sucesso parcial).
+                    if forma_pagamento != "100%_entrega":
+                        self._lancar_financeiro_pos_aprovacao(
+                            total,
+                            cliente,
+                            forma_pagamento,
+                            metodo_pagamento,
+                            cursor=cursor,
+                            operation_id=escolha.get("operation_id"),
+                        )
+                    # Encerra o ciclo de espera do orcamento na mesma TX:
+                    # a aprovacao NAO inicia a contagem de abandono. Se este
+                    # orcamento foi antes REPROVADO, o acompanhamento de
+                    # abandono daquele ciclo e revertido na mesma transacao
+                    # (Fase 6P): falha aqui propaga para o rollback integral
+                    # da aprovacao abaixo, sem sucesso parcial.
+                    garantir_tabelas_acompanhamento(cursor)
+                    encerrar_ciclo_orcamento_service(
+                        int(self.num_oc),
+                        situacao="APROVADO",
+                        usuario=getattr(getattr(self, "master", None), "usuario", None),
+                        cursor=cursor,
+                    )
+                    reverter_acompanhamento_aprovacao_service(
+                        int(self.num_oc),
+                        usuario=getattr(getattr(self, "master", None), "usuario", None),
+                        motivo=(
+                            "aprovacao posterior do cliente "
+                            f"(canal: {canal_aprovacao}; intervalo: {tipo_intervalo})"
+                        ),
+                        cursor=cursor,
+                    )
+                except Exception:
+                    conn.rollback()
+                    raise
+                try:
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+
+            self._ultimos_dados_salvos = dados_salvos
+            # Fase pos-commit: a aprovacao ja esta persistida (commit acima).
+            # Falhas de callback/resumo/PDF/WhatsApp sao registradas e avisadas,
+            # mas nunca invalidam nem simulam falha da aprovacao commitada.
+            try:
+                if callable(getattr(self, "on_save_callback", None)):
+                    self.on_save_callback()
+            except Exception:
+                logger.exception(
+                    "Falha no callback pos-aprovacao da O.S. %s (aprovacao ja commitada).",
+                    getattr(self, "num_oc", "?"),
+                )
+            _atualizar_resumo = getattr(self, "_atualizar_resumo_recebimentos_form", None)
+            if callable(_atualizar_resumo):
+                try:
+                    _atualizar_resumo()
+                except Exception:
+                    logger.exception(
+                        "Falha ao atualizar resumo pos-aprovacao da O.S. %s.",
+                        getattr(self, "num_oc", "?"),
+                    )
+            try:
+                caminho_pdf_os = self.gerar_documento_pdf(eh_os=True, forma_de_pagamento=forma_pagamento, dados_os=dados_salvos)
+                _oferecer_os = getattr(self, "_oferecer_envio_whatsapp", None)
+                if caminho_pdf_os and callable(_oferecer_os):
+                    _oferecer_os(caminho_pdf_os, "ORDEM DE SERVIÇO")
+            except Exception as e_pdf:
+                logger.exception(
+                    "Falha na geracao/envio do PDF pos-aprovacao da O.S. %s (aprovacao ja commitada).",
+                    getattr(self, "num_oc", "?"),
+                )
+                messagebox.showwarning(
+                    t('msg_titulo_aprovacao'),
+                    t('msg_aprovacao_ok_pdf_falhou').format(erro=e_pdf),
+                )
         except Exception as e:
+            logger.exception("Erro ao aprovar O.S. %s.", getattr(self, "num_oc", "?"))
             messagebox.showerror(t('msg_titulo_aprovacao'), t('msg_erro_aprovar_os').format(erro=e))
 
     # Tooltip for alert icon
@@ -4730,6 +6515,82 @@ class FrmOS(ctk.CTkToplevel):
 
         ctk.CTkButton(win, text="Fechar", fg_color="#c0392b", command=win.destroy).pack(pady=10)
 
+    def _maruri_buscar_catalogo(self, modelo: str) -> list[dict]:
+        """Busca modelo no catálogo dinâmico Maruri (fontes oficiais, com cache).
+
+        Falhas de rede/HTML retornam lista vazia (a busca segue para as
+        demais fontes); nunca propaga exceção.
+        """
+        try:
+            from busca_vista_fontes import maruri_buscar_no_catalogo
+
+            def buscar_html(url):
+                bruto, _ = self._buscar_pagina_tecnica(url, timeout=PRAZO_FONTE_BUSCA_VISTA)
+                return bruto
+
+            resultados = maruri_buscar_no_catalogo(modelo, buscar_html)
+
+            candidatos = []
+            for prod in resultados:
+                candidatos.append({
+                    "fabricante": "MARURI",
+                    "familia": modelo,
+                    "nome": prod["nome"],
+                    "codigo": "",
+                    "pdf_url": prod["url"],
+                    "fonte": "Maruri Fishing (Catálogo Oficial)",
+                    "origem_url": prod["url"],
+                    "verificado": False,
+                    "tipo_documento": "pagina_produto",
+                    "identificacao_exata": False,
+                    "parts": [],
+                    "maruri_tipo": prod["tipo"],
+                    "maruri_categoria_origem": prod["categoria_origem"],
+                    "maruri_url_produto": prod["url"],
+                })
+            return candidatos
+        except Exception as e:
+            logger.warning(f"Falha ao consultar catálogo Maruri para {modelo}: {e}")
+            return []
+
+    def _albatroz_buscar_catalogo(self, modelo: str, timeout_total: float = 45.0, resultados_compartilhados: list = None, lock: threading.Lock = None, status_compartilhado: list = None) -> tuple[list[dict], list[str]]:
+        """Busca modelo no catálogo dinâmico Albatroz Fishing (fontes oficiais).
+
+        Retorna (candidatos formatados, status por categoria). Falhas de
+        rede/HTML retornam lista vazia; nunca propaga exceção.
+        """
+        try:
+            from busca_vista_fontes import albatroz_buscar_no_catalogo
+
+            def buscar_html(url):
+                bruto, _ = self._buscar_pagina_tecnica(url, timeout=PRAZO_FONTE_BUSCA_VISTA)
+                return bruto
+
+            resultados, status_categorias = albatroz_buscar_no_catalogo(modelo, buscar_html, timeout_total, resultados_compartilhados, lock, status_compartilhado)
+
+            candidatos = []
+            for prod in resultados:
+                candidatos.append({
+                    "fabricante": "ALBATROZ",
+                    "familia": modelo,
+                    "nome": prod["nome"],
+                    "codigo": "",
+                    "pdf_url": prod["url"],
+                    "fonte": "Albatroz Fishing (Catálogo Oficial)",
+                    "origem_url": prod["url"],
+                    "verificado": False,
+                    "tipo_documento": "pagina_produto",
+                    "identificacao_exata": False,
+                    "parts": [],
+                    "albatroz_tipo": prod["tipo"],
+                    "albatroz_categoria_origem": prod["categoria_origem"],
+                    "albatroz_url_produto": prod["url"],
+                })
+            return candidatos, status_categorias
+        except Exception as e:
+            logger.warning(f"Falha ao consultar catálogo Albatroz para {modelo}: {e}")
+            return [], ["erro"]
+
     def buscar_vista_equipamento(self, equipamento_digitado=None):
         """Inicia ou cancela explicitamente uma busca técnica em segundo plano."""
         if self._busca_vista_em_andamento:
@@ -4822,6 +6683,25 @@ class FrmOS(ctk.CTkToplevel):
                     if not any(tipo in content_type for tipo in ("text/html", "application/xhtml", "application/xml", "text/xml")):
                         raise ValueError("Fonte não retornou página HTML ou mapa XML.")
                     return pagina
+
+                candidatos_dinamicos = []
+                _fab_up = str(fabricante_informado or "").strip().upper()
+                if not cancelamento.is_set() and _fab_up == "MARURI":
+                    candidatos_dinamicos = self._maruri_buscar_catalogo(modelo_catalogo)
+                elif not cancelamento.is_set() and _fab_up == "ALBATROZ":
+                    candidatos_dinamicos, _status_cat = self._albatroz_buscar_catalogo(
+                        modelo_catalogo, timeout_total=20.0
+                    )
+                if candidatos_dinamicos and not cancelamento.is_set():
+                    for candidato in candidatos_dinamicos:
+                        candidato["validado_no_catalogo"] = True
+                    catalogo_local = (candidatos_dinamicos, "ok", "")
+                    self._callbacks_busca_vista.put(
+                        lambda: self._concluir_busca_vista(
+                            termo, [], cancelamento.is_set(), catalogo=catalogo_local
+                        )
+                    )
+                    return
 
                 candidatos, estado, mensagem_catalogo = busca_vista_fontes.descobrir(
                     fabricante_informado, modelo_catalogo, buscar_indice, cancelamento
@@ -5080,11 +6960,71 @@ class FrmOS(ctk.CTkToplevel):
 
     def clicar_reprovado(self):
         if messagebox.askyesno(t('msg_titulo_reprovar'), t('msg_marcar_reprovado_confirmar'), parent=self):
-            self.salvar_documento(status="REPROVADO")
             with get_db_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute("UPDATE orcamentos_aguardo SET status='REPROVADO' WHERE id=?", (self.num_oc,))
-                conn.commit()
+                self.salvar_documento(status="REPROVADO", cursor=cursor)
+                try:
+                    registrar_historico_os(
+                        os_id=int(self.num_oc),
+                        status_novo="REPROVADO",
+                        acao="REPROVACAO",
+                        usuario=getattr(self.master, "usuario", None),
+                        status_anterior=obter_status_anterior_os(int(self.num_oc)),
+                        detalhes="Orcamento reprovado pelo cliente",
+                        cursor=cursor,
+                    )
+                except Exception:
+                    logger.exception("Falha ao registrar historico de reprovacao da O.S. %s.", self.num_oc)
+                cursor.execute(
+                    "UPDATE orcamentos_aguardo SET status='REPROVADO' WHERE id=?", (self.num_oc,)
+                )
+                try:
+                    _status_entrega_rep = ""
+                    _data_entrega_rep = ""
+                    try:
+                        cursor.execute(
+                            "SELECT status_entrega, data_entrega FROM orcamentos_aguardo WHERE id=?",
+                            (int(self.num_oc),),
+                        )
+                        _row_entrega = cursor.fetchone()
+                        if _row_entrega:
+                            _status_entrega_rep = str(_row_entrega[0] or "").strip().upper()
+                            _data_entrega_rep = str(_row_entrega[1] or "").strip()
+                    except sqlite3.Error:
+                        _status_entrega_rep = ""
+                        _data_entrega_rep = ""
+                    if _status_entrega_rep not in ("ENTREGUE", "DEVOLVIDA") and not _data_entrega_rep:
+                        garantir_tabelas_acompanhamento(cursor)
+                        criar_acompanhamento_os_a_partir_orcamento(
+                            os_id=int(self.num_oc),
+                            cliente=self.txt_cliente.get().strip().upper(),
+                            telefone=self._normalizar_telefone_whatsapp(self.txt_fone.get()),
+                            origem_ciclo="ORCAMENTO_REPROVADO",
+                            orcamento_id=int(self.num_oc),
+                            documento_tipo="ORCAMENTO",
+                            usuario=getattr(getattr(self, "master", None), "usuario", None),
+                            cursor=cursor,
+                        )
+                        encerrar_ciclo_orcamento_service(
+                            int(self.num_oc),
+                            situacao="REPROVADO",
+                            usuario=getattr(getattr(self, "master", None), "usuario", None),
+                            cursor=cursor,
+                        )
+                except Exception:
+                    logger.exception(
+                        "Falha ao iniciar acompanhamento de abandono da O.S. %s; transacao revertida.",
+                        self.num_oc,
+                    )
+                    conn.rollback()
+                    raise
+                try:
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+            if callable(self.on_save_callback):
+                self.on_save_callback()
             try:
                 enviar_registro_os_central_silencioso(
                     {
@@ -5101,7 +7041,7 @@ class FrmOS(ctk.CTkToplevel):
             try:
                 self._gerar_pdf_orcamento_reprovado_automatico(motivo="REPROVADO PELO CLIENTE")
             except Exception:
-                logger.exception("Falha ao gerar PDF automático de orçamento reprovado da O.S. %s.", self.num_oc)
+                logger.exception("Falha ao gerar PDF automatico de orcamento reprovado da O.S. %s.", self.num_oc)
             messagebox.showinfo("FRS", t('msg_orcamento_reprovado_sucesso'), parent=self)
 
     def pesquisar_orcamento(self):
@@ -5148,7 +7088,7 @@ class FrmOS(ctk.CTkToplevel):
         self._alternar_estado_botao_salvar(True)
         try:
             numero_salvo = self.num_oc
-            dados_salvos = self.salvar_documento(status="AGUARDANDO")
+            dados_salvos = self.salvar_documento(status=STATUS_AGUARDANDO_ORCAMENTO)
             if not dados_salvos:
                 self._auditar_salvar_entrada("falha", motivo="salvar_documento_retornou_vazio")
                 return
@@ -5199,9 +7139,12 @@ class FrmOS(ctk.CTkToplevel):
         if hasattr(self, 'btn_pdf'):
             self.btn_pdf.configure(state="disabled")
         try:
-            self.salvar_documento(status="AGUARDANDO")
+            status_atual = str(getattr(self, "status_documento", "") or "").strip().upper()
+            status_salvar = "AGUARDANDO" if status_atual in ("", "AGUARDANDO", "ORÇAMENTO", "ORCAMENTO", "NOVO") else status_atual
+            self.salvar_documento(status=status_salvar)
             caminho_pdf = self.gerar_documento_pdf(self.tipo_documento)
             if caminho_pdf:
+                self._ultimo_caminho_pdf = caminho_pdf
                 self._oferecer_envio_whatsapp(caminho_pdf, self.tipo_documento)
         except Exception as e:
             messagebox.showerror(t('msg_titulo_erro'), str(e), parent=self)
@@ -5210,7 +7153,112 @@ class FrmOS(ctk.CTkToplevel):
             if hasattr(self, 'btn_pdf'):
                 self.btn_pdf.configure(state="normal")
 
-    def gerar_pdf_fiel(self, caminho, tipo_documento=None, condicao_pagamento=None):
+    def gerar_pdf_fiel(self, caminho, tipo_documento=None, condicao_pagamento=None, dados_os=None):
+        dados = dados_os if isinstance(dados_os, dict) else getattr(self, "_ultimos_dados_salvos", None)
+        if not isinstance(dados, dict):
+            dados = {}
+
+        recebimentos_agrupados = []
+        total_recebido_fluxo = 0.0
+        manutencao_preventiva = {}
+        data_hora_aprovacao_historico = ""
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(
+                        "SELECT valor_total, sinal, saldo, dados_adicionais FROM orcamentos_aguardo WHERE id=?",
+                        (self.num_oc,),
+                    )
+                    row_db = cursor.fetchone()
+                except Exception:
+                    row_db = None
+                if row_db:
+                    dados["total"] = float(row_db[0] or 0.0)
+                    dados["sinal"] = float(row_db[1] or 0.0)
+                    dados["saldo"] = float(row_db[2] or 0.0)
+                    if row_db[3]:
+                        try:
+                            adic = json.loads(row_db[3])
+                            if isinstance(adic, dict) and adic.get("metodo_pagamento"):
+                                dados["metodo_pagamento"] = adic.get("metodo_pagamento")
+                        except Exception:
+                            pass
+                try:
+                    cursor.execute(
+                        """
+                        SELECT valor, metodo_pagamento FROM fluxo_caixa
+                        WHERE UPPER(COALESCE(tipo, '')) = 'ENTRADA'
+                          AND UPPER(COALESCE(categoria, '')) IN ('ORDEM DE SERVICO', 'ORDEM DE SERVIÇO')
+                          AND (descricao LIKE ? OR descricao LIKE ? OR descricao LIKE ?)
+                        ORDER BY id
+                        """,
+                        (
+                            f"O.S. {int(self.num_oc)} - %",
+                            f"SINAL O.S. {int(self.num_oc)} - %",
+                            f"ENTREGA O.S. {int(self.num_oc)} - %",
+                        ),
+                    )
+                    grupos = {}
+                    ordem_metodos = []
+                    for valor_lanc, metodo_lanc in cursor.fetchall():
+                        try:
+                            valor_float = float(valor_lanc or 0)
+                        except Exception:
+                            continue
+                        if valor_float <= 0:
+                            continue
+                        total_recebido_fluxo += valor_float
+                        metodo_norm = str(metodo_lanc or "").strip().upper()
+                        if not metodo_norm:
+                            continue
+                        if metodo_norm not in grupos:
+                            grupos[metodo_norm] = 0.0
+                            ordem_metodos.append(metodo_norm)
+                        grupos[metodo_norm] += valor_float
+                    recebimentos_agrupados = [(m, grupos[m]) for m in ordem_metodos]
+                except Exception:
+                    recebimentos_agrupados = []
+                    total_recebido_fluxo = 0.0
+                try:
+                    cursor.execute(
+                        """
+                        SELECT manutencao_preventiva, data_hora FROM historico_os
+                        WHERE os_id=? AND UPPER(COALESCE(acao, '')) = 'APROVACAO'
+                          AND COALESCE(manutencao_preventiva, '') <> ''
+                        ORDER BY id DESC LIMIT 1
+                        """,
+                        (self.num_oc,),
+                    )
+                    row_hist = cursor.fetchone()
+                except Exception:
+                    row_hist = None
+                if row_hist:
+                    data_hora_aprovacao_historico = str(row_hist[1] or "")
+                    try:
+                        mp_carregada = json.loads(row_hist[0]) if isinstance(row_hist[0], str) else row_hist[0]
+                        if isinstance(mp_carregada, dict):
+                            manutencao_preventiva = mp_carregada
+                    except Exception:
+                        pass
+                if not manutencao_preventiva:
+                    try:
+                        cursor.execute(
+                            "SELECT manutencao_preventiva FROM orcamentos_aguardo WHERE id=?",
+                            (self.num_oc,),
+                        )
+                        row_mp = cursor.fetchone()
+                        if row_mp and row_mp[0]:
+                            mp_carregada = json.loads(row_mp[0]) if isinstance(row_mp[0], str) else row_mp[0]
+                            if isinstance(mp_carregada, dict):
+                                manutencao_preventiva = mp_carregada
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if not manutencao_preventiva and isinstance(dados.get("manutencao_preventiva"), dict):
+            manutencao_preventiva = dados["manutencao_preventiva"]
+
         c = canvas.Canvas(caminho, pagesize=A4)
         largura, altura = A4
         data_atual = datetime.now().strftime("%d/%m/%Y")
@@ -5533,30 +7581,99 @@ class FrmOS(ctk.CTkToplevel):
         c.setFont("Helvetica-Bold", 10)
         if eh_os:
             c.drawString(50, y_pag, "CONDIÇÕES DA ORDEM DE SERVIÇO:")
+            y_pag -= 15
             c.setFont("Helvetica", 9)
-            
-            if forma_pagamento == "100%_total":
-                c.drawString(50, y_pag - 15, f"VALOR TOTAL: {formatar_monetario(total_geral)}")
-                c.drawString(50, y_pag - 30, "STATUS: PAGO")
-                c.drawRightString(largura - 50, y_pag - 15, "PRAZO:")
-                c.setFont("Helvetica-Bold", 10)
-                c.drawRightString(largura - 50, y_pag - 30, prazo_documento)
-            elif forma_pagamento == "100%_entrega":
-                c.drawString(50, y_pag - 15, f"VALOR TOTAL: {formatar_monetario(total_geral)}")
-                c.drawString(50, y_pag - 30, "PAGAMENTO TOTAL NA ENTREGA")
-                c.drawRightString(largura - 50, y_pag - 15, "PRAZO:")
-                c.setFont("Helvetica-Bold", 10)
-                c.drawRightString(largura - 50, y_pag - 30, prazo_documento)
-            else:
-                valor_sinal = OSCalculator.calcular_sinal_por_forma(total_geral, forma_pagamento)
-                c.drawString(50, y_pag - 15, f"SINAL RECEBIDO: {formatar_monetario(valor_sinal)}")
-                c.drawString(50, y_pag - 30, f"SALDO RESTANTE: {formatar_monetario(total_geral - valor_sinal)}")
-                c.drawRightString(largura - 50, y_pag - 15, "PRAZO:")
-                c.setFont("Helvetica-Bold", 10)
-                c.drawRightString(largura - 50, y_pag - 30, prazo_documento)
 
-            # Reserva espaço vertical para evitar sobreposição com o bloco de termos.
-            y_pag -= ESPACO_ENTRE_CONDICOES_E_TERMOS_OS
+            sinal_persistido = float(dados.get("sinal", 0.0) or 0.0) if isinstance(dados, dict) else 0.0
+            if sinal_persistido <= 0 and forma_pagamento == "manual" and getattr(self, "sinal_manual_val", 0.0) > 0:
+                sinal_persistido = float(self.sinal_manual_val)
+            tem_recebimento_persistido = sinal_persistido > 0 or total_recebido_fluxo > 0
+
+            for metodo_lanc, valor_lanc in recebimentos_agrupados:
+                c.drawString(50, y_pag, f"{metodo_lanc}: {formatar_monetario(valor_lanc)}")
+                y_pag -= 15
+            if recebimentos_agrupados:
+                c.drawString(50, y_pag, f"TOTAL RECEBIDO: {formatar_monetario(total_recebido_fluxo)}")
+                y_pag -= 15
+
+            y_condicoes = y_pag
+            if forma_pagamento == "100%_total":
+                c.drawString(50, y_pag, f"VALOR TOTAL: {formatar_monetario(total_geral)}")
+                y_pag -= 15
+                c.drawString(50, y_pag, "STATUS: PAGO")
+                y_pag -= 15
+            elif forma_pagamento == "100%_entrega":
+                c.drawString(50, y_pag, f"VALOR TOTAL: {formatar_monetario(total_geral)}")
+                y_pag -= 15
+                c.drawString(50, y_pag, "PAGAMENTO TOTAL NA ENTREGA")
+                y_pag -= 15
+            else:
+                if tem_recebimento_persistido:
+                    valor_sinal = sinal_persistido
+                else:
+                    valor_sinal = OSCalculator.calcular_sinal_por_forma(total_geral, forma_pagamento)
+                if total_recebido_fluxo > 0:
+                    saldo_restante = max(0.0, total_geral - total_recebido_fluxo)
+                else:
+                    saldo_restante = max(0.0, total_geral - valor_sinal)
+                c.drawString(50, y_pag, f"SINAL RECEBIDO: {formatar_monetario(valor_sinal)}")
+                y_pag -= 15
+                c.drawString(50, y_pag, f"SALDO RESTANTE: {formatar_monetario(saldo_restante)}")
+                y_pag -= 15
+                if saldo_restante == 0 and total_geral > 0:
+                    c.drawString(50, y_pag, "STATUS: PAGO")
+                    y_pag -= 15
+
+            c.drawRightString(largura - 50, y_condicoes, "PRAZO:")
+            c.setFont("Helvetica-Bold", 10)
+            c.drawRightString(largura - 50, y_condicoes - 15, prazo_documento)
+            c.setFont("Helvetica", 9)
+            y_pag -= 15
+
+            aprovacao = manutencao_preventiva.get("aprovacao", {}) if isinstance(manutencao_preventiva, dict) else {}
+            manutencao = manutencao_preventiva.get("manutencao", {}) if isinstance(manutencao_preventiva, dict) else {}
+
+            if aprovacao:
+                data_hora_aprovacao = str(aprovacao.get("data_hora", "") or data_hora_aprovacao_historico or "").strip()
+                if data_hora_aprovacao:
+                    try:
+                        data_hora_aprovacao = datetime.strptime(
+                            data_hora_aprovacao, "%Y-%m-%d %H:%M:%S"
+                        ).strftime("%d/%m/%Y %H:%M:%S")
+                    except ValueError:
+                        pass
+                    c.drawString(50, y_pag, f"APROVAÇÃO DO CLIENTE: {data_hora_aprovacao}")
+                    y_pag -= 14
+                canal_aprovacao = {
+                    "whatsapp": "WhatsApp",
+                    "telefone": "Telefone",
+                    "presencial": "Presencialmente",
+                    "presencialmente": "Presencialmente",
+                }.get(str(aprovacao.get("canal", "") or "").strip().lower())
+                if canal_aprovacao:
+                    c.drawString(50, y_pag, f"CANAL DA APROVAÇÃO: {canal_aprovacao}")
+                    y_pag -= 14
+
+            tipo_int = str(manutencao.get("tipo_intervalo", "")) if isinstance(manutencao, dict) else ""
+            if tipo_int and tipo_int != "sem_recomendacao":
+                c.setFont("Helvetica-Bold", 10)
+                c.drawString(50, y_pag, "MANUTENÇÃO PREVENTIVA RECOMENDADA:")
+                y_pag -= 15
+                c.setFont("Helvetica", 9)
+
+                meses_int = manutencao.get("meses")
+                intervalo_label = {
+                    "3_meses": "Revisão recomendada em 3 meses",
+                    "6_meses": "Revisão recomendada em 6 meses",
+                    "12_meses": "Revisão recomendada em 12 meses",
+                    "personalizado": f"Revisão recomendada em {meses_int} meses",
+                }.get(tipo_int)
+
+                if intervalo_label:
+                    c.drawString(50, y_pag, intervalo_label)
+                    y_pag -= 15
+
+            y_pag -= 12
         else:
             blocos_obs = []
             for i, eq in enumerate(equipamentos_pdf, start=1):

@@ -172,6 +172,7 @@ def registrar_recebimentos_os(
     valor_esperado: Any,
     etapa: str,
     data: str,
+    operation_id: str | None = None,
 ) -> bool:
     """Registra parcelas de uma etapa da O.S. como uma operação idempotente."""
     etapa_normalizada = str(etapa or "").strip().upper()
@@ -197,15 +198,43 @@ def registrar_recebimentos_os(
     if not parcelas or sum(valor for _, valor in parcelas) != esperado_centavos:
         raise ValueError("A soma dos pagamentos não corresponde ao valor esperado.")
 
-    existentes = _pagamentos_os(cursor, os_id, etapa_normalizada)
-    if existentes:
-        total_existente = sum(_valor_em_centavos(registro[2]) for registro in existentes)
-        if total_existente == esperado_centavos:
-            return False
-        raise sqlite3.Error(
-            f"A O.S. {int(os_id)} já possui recebimentos parciais nesta etapa "
-            f"(R$ {total_existente / 100:.2f}); confira o histórico antes de reprocessar."
+    # Idempotência por operation_id: se já existe operação com este UUID, não duplica
+    if operation_id:
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS operacoes_recebimento_os (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                os_id INTEGER NOT NULL,
+                etapa TEXT NOT NULL,
+                operation_id TEXT NOT NULL UNIQUE,
+                valor_total_cents INTEGER NOT NULL,
+                data_registro TEXT NOT NULL
+            )
+            """
         )
+        cursor.execute(
+            "SELECT os_id, etapa, valor_total_cents FROM operacoes_recebimento_os WHERE operation_id = ?",
+            (str(operation_id),),
+        )
+        row = cursor.fetchone()
+        if row:
+            existing_os_id, existing_etapa, existing_valor = row
+            if (int(existing_os_id) == int(os_id)
+                    and str(existing_etapa).upper() == etapa_normalizada
+                    and int(existing_valor) == esperado_centavos):
+                return False
+            raise ValueError("UUID reutilizado com parâmetros divergentes.")
+        # Novo operation_id: prossegue com o registro
+    else:
+        existentes = _pagamentos_os(cursor, os_id, etapa_normalizada)
+        if existentes:
+            total_existente = sum(_valor_em_centavos(registro[2]) for registro in existentes)
+            if total_existente == esperado_centavos:
+                return False
+            raise sqlite3.Error(
+                f"A O.S. {int(os_id)} já possui recebimentos parciais nesta etapa "
+                f"(R$ {total_existente / 100:.2f}); confira o histórico antes de reprocessar."
+            )
 
     prefixo = f"O.S. {int(os_id)} - {str(cliente or '').strip()}"
     if etapa_normalizada == "ENTREGA":
@@ -220,15 +249,31 @@ def registrar_recebimentos_os(
         if int(cursor.fetchone()[0] or 0):
             prefixo = f"SINAL {prefixo}"
 
-    for metodo, valor_centavos in parcelas:
-        descricao = f"{prefixo} [{etapa_normalizada}] [{metodo}]"
+    cursor.execute("SAVEPOINT receber_parcelas")
+    try:
+        for metodo, valor_centavos in parcelas:
+            descricao = f"{prefixo} [{etapa_normalizada}] [{metodo}]"
+            cursor.execute(
+                """
+                INSERT INTO fluxo_caixa (data, descricao, tipo, valor, categoria, metodo_pagamento)
+                VALUES (?, ?, 'ENTRADA', ?, 'ORDEM DE SERVICO', ?)
+                """,
+                (data, descricao, valor_centavos / 100, metodo),
+            )
+    except Exception:
+        cursor.execute("ROLLBACK TO receber_parcelas")
+        raise
+
+    if operation_id:
         cursor.execute(
             """
-            INSERT INTO fluxo_caixa (data, descricao, tipo, valor, categoria, metodo_pagamento)
-            VALUES (?, ?, 'ENTRADA', ?, 'ORDEM DE SERVICO', ?)
+            INSERT INTO operacoes_recebimento_os
+            (os_id, etapa, operation_id, valor_total_cents, data_registro)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (data, descricao, valor_centavos / 100, metodo),
+            (int(os_id), etapa_normalizada, str(operation_id), esperado_centavos, data),
         )
+
     return True
 
 
@@ -242,6 +287,46 @@ def editar_lancamento_financeiro(lancamento_id: int, descricao: str, valor: floa
         conn.commit()
 
 
+def _guarda_aprovacao_legada(descricao, tipo, categoria, valor, metodo_pagamento):
+    """Reconstrói a guarda determinística de um lançamento legado de aprovação.
+
+    Retorna ``(operation_id, os_id, valor_cents)`` apenas para descrições no
+    formato exato gerado por ``FrmOS._lancar_financeiro_pos_aprovacao``
+    (``O.S. {id} - ... (100% TOTAL)`` ou ``SINAL O.S. {id} - ... (50% ENTRADA)``,
+    ENTRADA de O.S.); qualquer outro lançamento retorna ``None`` e nenhuma
+    guarda é tocada.
+    """
+    if str(tipo or "").strip().upper() != "ENTRADA":
+        return None
+    if str(categoria or "").strip().upper() not in ("ORDEM DE SERVICO", "ORDEM DE SERVIÇO"):
+        return None
+    match = re.fullmatch(
+        r"(SINAL )?O\.S\. (\d+) - .* \((100% TOTAL|50% ENTRADA)\)",
+        str(descricao or "").strip(),
+    )
+    if not match:
+        return None
+    prefixo_sinal, os_id_texto, sufixo = match.groups()
+    if sufixo == "100% TOTAL":
+        if prefixo_sinal:
+            return None
+        forma = "100%_total"
+    elif prefixo_sinal:
+        forma = "50%_sinal"
+    else:
+        return None
+    try:
+        valor_cents = _valor_em_centavos(valor)
+    except ValueError:
+        return None
+    if valor_cents <= 0:
+        return None
+    os_id = int(os_id_texto)
+    metodo_norm = str(metodo_pagamento or "PIX").strip().upper()
+    operation_id = f"aprovacao-os-{os_id}-{forma}-{valor_cents}-{metodo_norm}"
+    return operation_id, os_id, valor_cents
+
+
 def excluir_lancamento_financeiro(lancamento_id: int, usuario: str = "") -> None:
     """Exclui somente o lançamento selecionado e registra seus dados no histórico."""
     try:
@@ -252,51 +337,70 @@ def excluir_lancamento_financeiro(lancamento_id: int, usuario: str = "") -> None
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("BEGIN IMMEDIATE")
-        cursor.execute(
-            """
-            SELECT data, descricao, tipo, valor, categoria, metodo_pagamento
-            FROM fluxo_caixa
-            WHERE id = ?
-            """,
-            (lancamento_id,),
-        )
-        registro = cursor.fetchone()
-        if registro is None:
-            raise sqlite3.Error("Lançamento não encontrado.")
-
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS historico_exclusoes_fluxo_caixa (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                lancamento_id INTEGER NOT NULL,
-                data_exclusao TEXT NOT NULL,
-                usuario TEXT,
-                data TEXT,
-                descricao TEXT,
-                tipo TEXT,
-                valor REAL,
-                categoria TEXT,
-                metodo_pagamento TEXT
+        try:
+            cursor.execute(
+                """
+                SELECT data, descricao, tipo, valor, categoria, metodo_pagamento
+                FROM fluxo_caixa
+                WHERE id = ?
+                """,
+                (lancamento_id,),
             )
-            """
-        )
-        cursor.execute(
-            """
-            INSERT INTO historico_exclusoes_fluxo_caixa
+            registro = cursor.fetchone()
+            if registro is None:
+                raise sqlite3.Error("Lançamento não encontrado.")
+
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS historico_exclusoes_fluxo_caixa (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    lancamento_id INTEGER NOT NULL,
+                    data_exclusao TEXT NOT NULL,
+                    usuario TEXT,
+                    data TEXT,
+                    descricao TEXT,
+                    tipo TEXT,
+                    valor REAL,
+                    categoria TEXT,
+                    metodo_pagamento TEXT
+                )
+                """
+            )
+            cursor.execute(
+                """
+                INSERT INTO historico_exclusoes_fluxo_caixa
                 (lancamento_id, data_exclusao, usuario, data, descricao, tipo, valor, categoria, metodo_pagamento)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                lancamento_id,
-                datetime.now().isoformat(timespec="seconds"),
-                str(usuario or ""),
-                *registro,
-            ),
-        )
-        cursor.execute("DELETE FROM fluxo_caixa WHERE id = ?", (lancamento_id,))
-        if cursor.rowcount != 1:
-            raise sqlite3.Error("O lançamento selecionado não foi excluído.")
-        conn.commit()
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    lancamento_id,
+                    datetime.now().isoformat(timespec="seconds"),
+                    str(usuario or ""),
+                    *registro,
+                ),
+            )
+            guarda = _guarda_aprovacao_legada(registro[1], registro[2], registro[4], registro[3], registro[5])
+            if guarda is not None:
+                operation_id, os_id_guarda, valor_cents = guarda
+                tabela_guarda = cursor.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='operacoes_recebimento_os'"
+                ).fetchone()
+                if tabela_guarda:
+                    cursor.execute(
+                        """
+                        DELETE FROM operacoes_recebimento_os
+                        WHERE operation_id = ? AND os_id = ? AND etapa = 'APROVACAO'
+                          AND valor_total_cents = ?
+                        """,
+                        (operation_id, os_id_guarda, valor_cents),
+                    )
+            cursor.execute("DELETE FROM fluxo_caixa WHERE id = ?", (lancamento_id,))
+            if cursor.rowcount != 1:
+                raise sqlite3.Error("O lançamento selecionado não foi excluído.")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
 
 def estornar_lancamento_financeiro(lancamento_id: int) -> None:

@@ -667,6 +667,83 @@ class IdentityProvisioningService:
         )
         return dict(rows[0])
 
+    def provisionar_oficina_beta(
+        self,
+        *,
+        actor: str = "provisionamento-beta-1068",
+        identificador_beta: str | None = None,
+    ) -> dict[str, Any]:
+        actor_normalizado = self._texto_obrigatorio(
+            actor, "Ator da auditoria"
+        )
+        token_beta = str(identificador_beta or "").strip() or uuid4().hex
+        nome = f"FRS OFICINA BETA 1.0.68 (TESTE) {token_beta[:8]}"
+        email = f"beta-{token_beta[:12]}@frs-beta.test"
+        existente = self._primeiro("oficinas", email=email)
+        if existente:
+            if existente.get("excluido_em"):
+                raise IdentityValidationError("Oficina beta excluída.")
+            self._exigir_estado(existente, "ATIVA", "Oficina")
+            self._auditar(
+                "oficina_beta_provisionamento_idempotente",
+                actor_normalizado,
+                oficina_id=existente.get("id"),
+            )
+            return existente
+        existente = self._primeiro("oficinas", nome=nome)
+        if existente:
+            if existente.get("excluido_em"):
+                raise IdentityValidationError("Oficina beta excluída.")
+            self._exigir_estado(existente, "ATIVA", "Oficina")
+            self._auditar(
+                "oficina_beta_provisionamento_idempotente",
+                actor_normalizado,
+                oficina_id=existente.get("id"),
+            )
+            return existente
+
+        dados = {
+            "id": str(uuid4()),
+            "nome": nome,
+            "documento": None,
+            "email": email,
+            "status": "ATIVA",
+            "fuso_horario": "America/Sao_Paulo",
+        }
+        oficina = self._inserir_ou_resolver(
+            "oficinas",
+            dados,
+            filtros={"email": email},
+            campos_esperados={
+                "nome": nome,
+                "email": email,
+                "status": "ATIVA",
+            },
+            mensagem_conflito="Não foi possível criar a oficina beta sem duplicidade.",
+        )
+        self._auditar(
+            "oficina_beta_provisionada",
+            actor_normalizado,
+            oficina_id=oficina.get("id"),
+        )
+        return oficina
+
+    def provisionar_instalacao_beta(
+        self,
+        *,
+        oficina_id: str,
+        credencial_instalacao: str,
+        actor: str = "provisionamento-beta-1068",
+    ) -> dict[str, Any]:
+        publico = f"beta-inst-{uuid4().hex[:12]}"
+        return self.provisionar_instalacao(
+            oficina_id=oficina_id,
+            credencial_instalacao=credencial_instalacao,
+            identificador_publico=publico,
+            apelido="FRS Oficina 1.0.68 Beta (sandbox)",
+            actor=actor,
+        )
+
     def _obter_oficina(self, oficina_id: str) -> dict[str, Any]:
         oficina = self._primeiro("oficinas", id=oficina_id)
         if not oficina:

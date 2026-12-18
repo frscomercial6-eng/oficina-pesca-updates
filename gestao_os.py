@@ -4,6 +4,8 @@ import customtkinter as ctk
 import os
 import json
 import re
+import webbrowser
+from urllib.parse import quote
 from tkinter import messagebox, ttk
 from datetime import datetime
 from config import CAMINHO_BANCO, inicializar_banco, get_db_connection, enviar_registro_os_central_silencioso, get_logger
@@ -235,11 +237,69 @@ class FrmGestaoOrcamentos(ctk.CTkToplevel):
             try:
                 status_final = normalizar_status_orcamento(novo_status)
                 if str(status_final).upper() == "FINALIZADO":
-                    from core.os_repository import garantir_colunas_orcamentos_aguardo
+                    from core.os_repository import garantir_colunas_orcamentos_aguardo, registrar_historico_os
                     garantir_colunas_orcamentos_aguardo()
                     with get_db_connection() as conn:
                         cursor = conn.cursor()
-                        data_finalizacao = datetime.now().strftime("%d/%m/%Y")
+                        data_hora_finalizacao = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        data_finalizacao_hoje = datetime.now().strftime("%d/%m/%Y")
+                        cursor.execute(
+                            "SELECT status, data_finalizacao FROM orcamentos_aguardo WHERE id = ?",
+                            (int(num_os),),
+                        )
+                        row_atual = cursor.fetchone() or ("", "")
+                        status_anterior_finalizacao = str(row_atual[0] or "")
+                        data_finalizacao = str(row_atual[1] or "").strip() or data_finalizacao_hoje
+
+                        mp_base = {}
+                        try:
+                            cursor.execute(
+                                """
+                                SELECT manutencao_preventiva FROM historico_os
+                                WHERE os_id=? AND UPPER(COALESCE(acao, '')) IN ('APROVACAO', 'FINALIZACAO')
+                                  AND COALESCE(manutencao_preventiva, '') <> ''
+                                ORDER BY id DESC LIMIT 1
+                                """,
+                                (int(num_os),),
+                            )
+                            row_mp_hist = cursor.fetchone()
+                            if row_mp_hist and row_mp_hist[0]:
+                                mp_hist = json.loads(row_mp_hist[0]) if isinstance(row_mp_hist[0], str) else row_mp_hist[0]
+                                if isinstance(mp_hist, dict):
+                                    mp_base = mp_hist
+                        except Exception:
+                            pass
+                        if not mp_base:
+                            try:
+                                cursor.execute(
+                                    "SELECT manutencao_preventiva FROM orcamentos_aguardo WHERE id = ?",
+                                    (int(num_os),),
+                                )
+                                row_mp_col = cursor.fetchone()
+                                if row_mp_col and row_mp_col[0]:
+                                    mp_col = json.loads(row_mp_col[0]) if isinstance(row_mp_col[0], str) else row_mp_col[0]
+                                    if isinstance(mp_col, dict):
+                                        mp_base = mp_col
+                            except Exception:
+                                pass
+
+                        manutencao_atual = mp_base.get("manutencao") if isinstance(mp_base.get("manutencao"), dict) else {}
+                        ja_finalizada_mp = bool(str(manutencao_atual.get("data_hora_finalizacao") or "").strip())
+                        mp_finalizacao = dict(mp_base)
+                        if not isinstance(mp_finalizacao.get("manutencao"), dict):
+                            mp_finalizacao["manutencao"] = {}
+                        if not ja_finalizada_mp:
+                            mp_finalizacao["manutencao"]["data_hora_finalizacao"] = data_hora_finalizacao
+                            try:
+                                from core.os_service import calcular_proxima_revisao_mp
+                                mp_finalizacao["manutencao"]["proxima_revisao"] = calcular_proxima_revisao_mp(
+                                    str(mp_finalizacao["manutencao"].get("tipo_intervalo", "") or ""),
+                                    mp_finalizacao["manutencao"].get("meses"),
+                                    data_finalizacao,
+                                )
+                            except Exception:
+                                pass
+
                         cursor.execute(
                             """
                             UPDATE orcamentos_aguardo
@@ -250,7 +310,100 @@ class FrmGestaoOrcamentos(ctk.CTkToplevel):
                             """,
                             (status_final, data_finalizacao, num_os),
                         )
+                        if not ja_finalizada_mp:
+                            try:
+                                usuario_candidato = getattr(getattr(self, "master", None), "usuario", "") or ""
+                                registrar_historico_os(
+                                    os_id=int(num_os),
+                                    status_novo="FINALIZADO",
+                                    acao="FINALIZACAO",
+                                    usuario=str(usuario_candidato) if isinstance(usuario_candidato, str) else "",
+                                    status_anterior=status_anterior_finalizacao,
+                                    detalhes="O.S. finalizada aguardando retirada",
+                                    manutencao_preventiva=json.dumps(mp_finalizacao, ensure_ascii=False),
+                                    cursor=cursor,
+                                )
+                            except Exception:
+                                pass
+
+                        # Atualizar/criar alerta de manutenção preventiva
+                        try:
+                            from core.os_service import _atualizar_ou_criar_alerta_manutencao
+                            _proxima_rev = mp_finalizacao.get("manutencao", {}).get("proxima_revisao", "")
+                            if _proxima_rev:
+                                _equip = item[0] if isinstance(item, (list, tuple)) and len(item) > 0 else ""
+                                _atualizar_ou_criar_alerta_manutencao(
+                                    os_id=int(num_os),
+                                    cliente=str(item[1] if len(item) > 1 else ""),
+                                    equipamento=str(_equip or "") if isinstance(_equip, str) else str(_equip.get("equipamento", "") if isinstance(_equip, dict) else ""),
+                                    proxima_revisao=_proxima_rev,
+                                )
+                        except Exception:
+                            pass
+
+                        # Fase 6K: FINALIZADO sem retirada inicia o acompanhamento
+                        # de abandono na mesma TX/cursor (idempotente). Aprovacao,
+                        # emissao ou execucao nao passam por este gatilho.
+                        _row_acc = None
+                        try:
+                            cursor.execute(
+                                "SELECT cliente, telefone_cliente_whatsapp, status_entrega, data_entrega FROM orcamentos_aguardo WHERE id = ?",
+                                (int(num_os),),
+                            )
+                            _row_acc = cursor.fetchone()
+                        except Exception:
+                            try:
+                                cursor.execute(
+                                    "SELECT cliente, telefone_cliente_whatsapp FROM orcamentos_aguardo WHERE id = ?",
+                                    (int(num_os),),
+                                )
+                                _row_base = cursor.fetchone()
+                                if _row_base:
+                                    _row_acc = (_row_base[0], _row_base[1], "", "")
+                            except Exception:
+                                _row_acc = None
+                        _status_entrega_fin = str(_row_acc[2] or "").strip().upper() if _row_acc else ""
+                        _data_entrega_fin = str(_row_acc[3] or "").strip() if _row_acc else ""
+                        if _row_acc and _status_entrega_fin not in ("ENTREGUE", "DEVOLVIDA") and not _data_entrega_fin:
+                            from core.acompanhamento_os_service import (
+                                criar_acompanhamento_os_a_partir_orcamento,
+                                garantir_tabelas_acompanhamento,
+                            )
+
+                            garantir_tabelas_acompanhamento(cursor)
+                            criar_acompanhamento_os_a_partir_orcamento(
+                                os_id=int(num_os),
+                                cliente=str(_row_acc[0] or (item[1] if len(item) > 1 else "") or ""),
+                                telefone=str(_row_acc[1] or ""),
+                                origem_ciclo="OS_FINALIZADA",
+                                orcamento_id=int(num_os),
+                                documento_tipo="OS",
+                                usuario=str(getattr(getattr(self, "master", None), "usuario", "") or ""),
+                                cursor=cursor,
+                            )
                         conn.commit()
+
+                    quer_mensagem = messagebox.askyesno(
+                        t("msg_titulo_mensagem_retirada", default="Mensagem de retirada"),
+                        t("msg_pergunta_preparar_retirada", default="Deseja preparar a mensagem de retirada para o cliente?"),
+                        parent=dialogo,
+                    )
+                    if quer_mensagem:
+                        cliente_nome = str(item[1] or "")
+                        self.mensagem_pronta_retirada(os_id=int(num_os), cliente=cliente_nome)
+                elif str(status_final).upper() == "APROVADO":
+                    # Fase 6P: aprovacao somente pelo fluxo oficial da tela de
+                    # O.S. (financeiro + ciclos na mesma transacao); o caminho
+                    # generico nao pode contornar essas regras.
+                    messagebox.showwarning(
+                        t("msg_titulo_atencao", default="Atenção"),
+                        t(
+                            "gestao_aprovacao_fluxo_oficial",
+                            default="A aprovação deve ser feita na tela da O.S.: ela lança o financeiro e encerra/reverte os ciclos de acompanhamento na mesma transação. Abra a O.S. para aprovar com segurança.",
+                        ),
+                        parent=dialogo,
+                    )
+                    return
                 else:
                     mudar_status_orcamento(int(num_os), status_final)
                 try:
@@ -296,6 +449,192 @@ class FrmGestaoOrcamentos(ctk.CTkToplevel):
             hover_color="#27ae60",
             command=lambda: aplicar(status_var.get()),
         ).pack(pady=(0, 8))
+
+    def mensagem_pronta_retirada(self, os_id=None, cliente=None):
+        """Prepara e exibe a mensagem pronta de retirada para o cliente."""
+        try:
+            from dados_oficina import obter_dados_oficina
+        except Exception:
+            obter_dados_oficina = None
+
+        dados_oficina_nome = ""
+        if obter_dados_oficina is not None:
+            try:
+                dados = obter_dados_oficina() or {}
+                dados_oficina_nome = str(dados.get("nome_oficina", ""))
+            except Exception:
+                dados_oficina_nome = ""
+
+        data_hora_finalizacao = ""
+        data_finalizacao = ""
+        telefone_cliente = ""
+        proxima_revisao = ""
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT data_finalizacao, telefone_cliente_whatsapp FROM orcamentos_aguardo WHERE id = ?",
+                    (int(os_id),),
+                )
+                row = cursor.fetchone()
+                if row:
+                    data_finalizacao = str(row[0] or "")
+                    telefone_cliente = str(row[1] or "")
+                mp_mensagem = {}
+                try:
+                    cursor.execute(
+                        """
+                        SELECT manutencao_preventiva FROM historico_os
+                        WHERE os_id=? AND UPPER(COALESCE(acao, '')) IN ('FINALIZACAO', 'APROVACAO')
+                          AND COALESCE(manutencao_preventiva, '') <> ''
+                        ORDER BY id DESC LIMIT 1
+                        """,
+                        (int(os_id),),
+                    )
+                    row_mp_hist = cursor.fetchone()
+                    if row_mp_hist and row_mp_hist[0]:
+                        mp_hist = json.loads(row_mp_hist[0]) if isinstance(row_mp_hist[0], str) else row_mp_hist[0]
+                        if isinstance(mp_hist, dict):
+                            mp_mensagem = mp_hist
+                except Exception:
+                    pass
+                if not mp_mensagem:
+                    try:
+                        cursor.execute(
+                            "SELECT manutencao_preventiva FROM orcamentos_aguardo WHERE id = ?",
+                            (int(os_id),),
+                        )
+                        row_mp_col = cursor.fetchone()
+                        if row_mp_col and row_mp_col[0]:
+                            mp_col = json.loads(row_mp_col[0]) if isinstance(row_mp_col[0], str) else row_mp_col[0]
+                            if isinstance(mp_col, dict):
+                                mp_mensagem = mp_col
+                    except Exception:
+                        pass
+                manutencao_msg = mp_mensagem.get("manutencao") if isinstance(mp_mensagem.get("manutencao"), dict) else {}
+                if manutencao_msg:
+                    data_hora_finalizacao = str(manutencao_msg.get("data_hora_finalizacao", "") or "")
+                    proxima_revisao = str(manutencao_msg.get("proxima_revisao", "") or "")
+                    if not proxima_revisao and data_finalizacao:
+                        try:
+                            from core.os_service import calcular_proxima_revisao_mp
+                            proxima_revisao = calcular_proxima_revisao_mp(
+                                str(manutencao_msg.get("tipo_intervalo", "") or ""),
+                                manutencao_msg.get("meses"),
+                                data_finalizacao,
+                            ) or ""
+                        except Exception:
+                            pass
+                if not data_hora_finalizacao and data_finalizacao:
+                    data_hora_finalizacao = data_finalizacao
+        except Exception:
+            pass
+
+        # Converte data ISO (YYYY-MM-DD HH:MM:SS) para formato brasileiro (DD/MM/YYYY à HH:MM:SS)
+        if data_hora_finalizacao:
+            try:
+                from datetime import datetime
+                dt = datetime.strptime(data_hora_finalizacao, "%Y-%m-%d %H:%M:%S")
+                data_hora_finalizacao = dt.strftime("%d/%m/%Y às %H:%M:%S")
+            except Exception:
+                try:
+                    from datetime import datetime
+                    dt = datetime.strptime(data_hora_finalizacao, "%d/%m/%Y")
+                    data_hora_finalizacao = dt.strftime("%d/%m/%Y às 00:00:00")
+                except Exception:
+                    pass
+
+        nome_cliente = str(cliente or "—")
+        texto = (
+            f"Olá, pescador, {nome_cliente}!\n\n"
+            f"Sua Ordem de Serviço nº {int(os_id)} foi finalizada.\n"
+        )
+        if data_hora_finalizacao:
+            texto += f"finalizada no dia {data_hora_finalizacao}\n"
+        if proxima_revisao:
+            texto += f"Próxima revisão preventiva: {proxima_revisao}\n"
+        texto += (
+            "\nSeu equipamento está pronto e aguardando sua retirada.\n\n"
+            f"{dados_oficina_nome}"
+        )
+
+        dialogo = ctk.CTkToplevel(self)
+        dialogo.title(t("ui_mensagem_retirada_titulo", default="Mensagem de Retirada"))
+        dialogo.geometry("500x400")
+        dialogo.resizable(False, False)
+        dialogo.configure(fg_color="#161b22")
+        dialogo.grab_set()
+        dialogo.focus_force()
+        dialogo.lift()
+
+        ctk.CTkLabel(
+            dialogo,
+            text=t("ui_mensagem_retirada_label", default="Revise a mensagem abaixo:"),
+            font=("Arial", 12, "bold"),
+            text_color="#ecf0f1",
+        ).pack(pady=(15, 5), padx=20)
+
+        texto_widget = ctk.CTkTextbox(dialogo, width=450, height=250)
+        texto_widget.pack(padx=20, pady=(0, 10), fill="both", expand=True)
+        texto_widget.insert("0.0", texto)
+
+        def _texto_atual_retirada():
+            try:
+                return texto_widget.get("1.0", "end-1c").strip() or texto
+            except Exception:
+                return texto
+
+        def _abrir_whatsapp_retirada():
+            mensagem = _texto_atual_retirada()
+            digitos = re.sub(r"\D", "", str(telefone_cliente or ""))
+            if digitos and len(digitos) in (10, 11):
+                digitos = f"55{digitos}"
+            link = f"https://wa.me/{digitos}?text={quote(mensagem)}" if digitos else f"https://wa.me/?text={quote(mensagem)}"
+            try:
+                webbrowser.open(link)
+            except Exception:
+                messagebox.showwarning(t("msg_titulo_whatsapp"), t("msg_whatsapp_nao_aberto"), parent=dialogo)
+
+        def _copiar_mensagem_retirada():
+            try:
+                dialogo.clipboard_clear()
+                dialogo.clipboard_append(_texto_atual_retirada())
+                messagebox.showinfo(
+                    t("msg_titulo_mensagem_retirada", default="Mensagem de retirada"),
+                    t("msg_mensagem_copiada", default="Mensagem copiada."),
+                    parent=dialogo,
+                )
+            except Exception:
+                pass
+
+        f_btns = ctk.CTkFrame(dialogo, fg_color="#161b22")
+        f_btns.pack(pady=(0, 15))
+        ctk.CTkButton(
+            f_btns,
+            text=t("ui_btn_whatsapp", default="WhatsApp"),
+            fg_color="#128c7e",
+            hover_color="#0e6b5f",
+            command=_abrir_whatsapp_retirada,
+            width=120,
+        ).pack(side="left", padx=4)
+        ctk.CTkButton(
+            f_btns,
+            text=t("ui_btn_copiar_mensagem", default="Copiar mensagem"),
+            fg_color="#2471a3",
+            hover_color="#1a5276",
+            command=_copiar_mensagem_retirada,
+            width=140,
+        ).pack(side="left", padx=4)
+        ctk.CTkButton(
+            f_btns,
+            text=t("btn_fechar", default="Fechar"),
+            fg_color="#c0392b",
+            hover_color="#e74c3c",
+            command=dialogo.destroy,
+            width=120,
+        ).pack(side="left", padx=4)
+
+        dialogo.wait_window()
 
     def buscar_os(self):
         termo_bruto = self.ent_busca.get().strip()
@@ -375,7 +714,7 @@ class FrmGestaoOrcamentos(ctk.CTkToplevel):
 
         num_os = int(self.dados_os[0])
         status_atual = str(self.dados_os[7] or "").upper().strip()
-        if status_atual == "FINALIZADO":
+        if status_atual in ("FINALIZADO", "REPROVADO", "REPROVADA"):
             abrir_recibos = getattr(self.master, "gerar_recibo_menu_lateral", None)
             if callable(abrir_recibos):
                 abrir_recibos()
@@ -525,7 +864,7 @@ class FrmGestaoOrcamentos(ctk.CTkToplevel):
             janela = tela_os.FrmOS(self.master, id_orc=num_os)
             janela.focus_force()
             if status_atual == "APROVADO":
-                janela.gerar_documento_pdf("ORDEM DE SERVIÇO")
+                janela.gerar_documento_pdf("ORDEM DE SERVIÇO", dados_os=self.dados_os)
             else:
                 messagebox.showinfo(
                     "Aprovação",
@@ -539,10 +878,21 @@ class FrmGestaoOrcamentos(ctk.CTkToplevel):
         if not self.dados_os:
             messagebox.showwarning("Aviso", "Selecione um orçamento na lista.", parent=self)
             return
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("UPDATE orcamentos_aguardo SET status = 'REPROVADO' WHERE id = ?", (self.dados_os[0],))
-            conn.commit()
+        # Fase 6P: reprovar por aqui executa as regras oficiais transacionais
+        # (historico REPROVACAO + acompanhamento de abandono + ciclo), sem
+        # UPDATE direto de status que contornaria o fluxo oficial.
+        try:
+            mudar_status_orcamento(int(self.dados_os[0]), "REPROVADO")
+        except Exception as exc:
+            messagebox.showerror(
+                t("msg_titulo_erro", default="Erro"),
+                t(
+                    "gestao_reprovar_erro",
+                    default="Não foi possível reprovar o orçamento: {erro}",
+                ).format(erro=exc),
+                parent=self,
+            )
+            return
         messagebox.showwarning("Aviso", "Orçamento marcado como REPROVADO.")
         self.buscar_os()
         self._notificar_dashboard()

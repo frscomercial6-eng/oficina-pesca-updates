@@ -1,2 +1,2 @@
-versao=1.0.67
-novidades=v1.0.67: melhorias no PDV e Busca Vista. Restauração e sincronização automática temporariamente bloqueadas por segurança.
+versao=1.0.68
+novidades=v1.0.68: melhorias no PDV e Busca Vista. Restauração e sincronização automática temporariamente bloqueadas por segurança.

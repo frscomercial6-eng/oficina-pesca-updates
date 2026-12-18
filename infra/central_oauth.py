@@ -668,16 +668,24 @@ class GerenciadorOAuth:
         """Marca a conexao como revogada."""
         return self.marcar_invalida(oficina_id, provider)
 
-    def listar_conexoes(self, oficina_id: str) -> list[dict[str, Any]]:
-        """Lista provedores conectados para uma oficina."""
+    def listar_conexoes(
+        self, oficina_id: str, ambiente: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Lista provedores conectados para uma oficina.
+
+        Quando ``ambiente`` é informado, filtra apenas conexões daquele
+        ambiente (útil para verificar Sandbox e Produção separadamente).
+        """
         client = self._client()
-        resposta = (
+        query = (
             client.table("central_oauth_connections")
             .select(
                 "provider, ambiente, status, created_at, updated_at, "
                 "expires_at, scope, sem_expiracao"
             )
             .eq("oficina_id", oficina_id)
-            .execute()
         )
+        if ambiente:
+            query = query.eq("ambiente", ambiente)
+        resposta = query.execute()
         return [dict(row) for row in (getattr(resposta, "data", None) or [])]

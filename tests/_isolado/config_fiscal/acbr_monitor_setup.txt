@@ -1,0 +1,7 @@
+CONFIGURACAO PADRAO ACBrMonitor
+================================
+Pasta monitor: F:\PROGRAMA\FRS-OFICINA-PESCA-ORIGINAL\tests\_isolado\config_fiscal\acbr_monitor
+ENT (entrada): F:\PROGRAMA\FRS-OFICINA-PESCA-ORIGINAL\tests\_isolado\config_fiscal\acbr_monitor\ENT.txt
+SAI (saida): F:\PROGRAMA\FRS-OFICINA-PESCA-ORIGINAL\tests\_isolado\config_fiscal\acbr_monitor\SAI.txt
+INI ACBr: F:\PROGRAMA\FRS-OFICINA-PESCA-ORIGINAL\tests\_isolado\config_fiscal\acbrlib.ini
+Modalidade fiscal: nfe

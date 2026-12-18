@@ -18,3 +18,4 @@ pypdf>=5.0,<7
 pypdfium2>=4.30
 ctranslate2>=4.0,<5
 sentencepiece>=0.2,<0.3
+customtkinter>=5.2.0

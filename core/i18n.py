@@ -122,7 +122,18 @@ def _normalizar_locale(locale: str | None) -> str:
     """Valida o nome do idioma; aceita variações (pt-br, PT_BR, en-US...)."""
     nome = (locale or "").strip().replace("-", "_").replace(".", "_")
     mapa = {v.lower(): v for v in SUPPORTED_LOCALES}
-    return mapa.get(nome.lower(), "")
+    chave = nome.lower()
+    if chave in mapa:
+        return mapa[chave]
+    # Alias externos: es-419 (espanhol latino-americano do projeto) e
+    # códigos curtos de idioma vindos de configuração/SO.
+    if chave.startswith("es"):
+        return "es_UY"
+    if chave.startswith("en"):
+        return "en_US"
+    if chave.startswith("pt"):
+        return "pt_BR"
+    return ""
 
 
 def _resolver_locale_inicial() -> str:

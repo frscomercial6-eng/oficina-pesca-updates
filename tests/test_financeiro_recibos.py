@@ -645,6 +645,117 @@ class TestFinanceiroRecibos(unittest.TestCase):
         ).fetchone()
         self.assertEqual(historico, (1, "operador", "Entrada", 100))
 
+    def _criar_tabela_guardas(self):
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS operacoes_recebimento_os (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                os_id INTEGER NOT NULL,
+                etapa TEXT NOT NULL,
+                operation_id TEXT NOT NULL UNIQUE,
+                valor_total_cents INTEGER NOT NULL,
+                data_registro TEXT NOT NULL
+            )
+            """
+        )
+
+    def test_exclusao_legada_remove_somente_guarda_correspondente(self):
+        self._criar_tabela_guardas()
+        self.conn.executescript(
+            """
+            INSERT INTO fluxo_caixa (data, descricao, tipo, valor, categoria, metodo_pagamento) VALUES
+                ('03/11/2026', 'SINAL O.S. 21 - Cliente Exemplo (50% ENTRADA)', 'ENTRADA', 50, 'ORDEM DE SERVIÇO', 'PIX'),
+                ('03/11/2026', 'O.S. 22 - Outro Cliente (100% TOTAL)', 'ENTRADA', 80, 'ORDEM DE SERVIÇO', 'PIX'),
+                ('03/11/2026', 'O.S. 21 - Cliente Exemplo (100% TOTAL)', 'ENTRADA', 100, 'ORDEM DE SERVIÇO', 'DINHEIRO');
+            INSERT INTO operacoes_recebimento_os (os_id, etapa, operation_id, valor_total_cents, data_registro) VALUES
+                (21, 'APROVACAO', 'aprovacao-os-21-50%_sinal-5000-PIX', 5000, '03/11/2026'),
+                (22, 'APROVACAO', 'aprovacao-os-22-100%_total-8000-PIX', 8000, '03/11/2026'),
+                (21, 'APROVACAO', 'aprovacao-os-21-100%_total-10000-DINHEIRO', 10000, '03/11/2026'),
+                (21, 'APROVACAO', 'uuid-fixo-21', 5000, '03/11/2026');
+            """
+        )
+        self.conn.commit()
+
+        with patch.object(financeiro_repository, "get_db_connection", self.conexao_teste):
+            financeiro_repository.excluir_lancamento_financeiro(1, "operador")
+
+        self.assertEqual(
+            [row[0] for row in self.conn.execute("SELECT id FROM fluxo_caixa ORDER BY id")],
+            [2, 3],
+        )
+        restantes = {
+            row[0]
+            for row in self.conn.execute("SELECT operation_id FROM operacoes_recebimento_os")
+        }
+        self.assertEqual(
+            restantes,
+            {
+                "aprovacao-os-22-100%_total-8000-PIX",
+                "aprovacao-os-21-100%_total-10000-DINHEIRO",
+                "uuid-fixo-21",
+            },
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM historico_exclusoes_fluxo_caixa").fetchone()[0],
+            1,
+        )
+
+    def test_exclusao_falha_ao_remover_guarda_faz_rollback(self):
+        self._criar_tabela_guardas()
+        self.conn.execute(
+            "INSERT INTO fluxo_caixa (data, descricao, tipo, valor, categoria, metodo_pagamento) "
+            "VALUES ('03/11/2026', 'SINAL O.S. 21 - Cliente Exemplo (50% ENTRADA)', 'ENTRADA', 50, 'ORDEM DE SERVIÇO', 'PIX')"
+        )
+        self.conn.execute(
+            "INSERT INTO operacoes_recebimento_os (os_id, etapa, operation_id, valor_total_cents, data_registro) "
+            "VALUES (21, 'APROVACAO', 'aprovacao-os-21-50%_sinal-5000-PIX', 5000, '03/11/2026')"
+        )
+        self.conn.execute(
+            """
+            CREATE TRIGGER falhar_delete_guarda_teste BEFORE DELETE ON operacoes_recebimento_os
+            BEGIN SELECT RAISE(ABORT, 'falha guarda injetada'); END
+            """
+        )
+        self.conn.commit()
+
+        with patch.object(financeiro_repository, "get_db_connection", self.conexao_teste):
+            with self.assertRaises(sqlite3.IntegrityError):
+                financeiro_repository.excluir_lancamento_financeiro(1, "operador")
+
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM fluxo_caixa").fetchone()[0], 1)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM operacoes_recebimento_os").fetchone()[0], 1
+        )
+        tabela_hist = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='historico_exclusoes_fluxo_caixa'"
+        ).fetchone()
+        if tabela_hist:
+            self.assertEqual(
+                self.conn.execute("SELECT COUNT(*) FROM historico_exclusoes_fluxo_caixa").fetchone()[0],
+                0,
+            )
+
+    def test_exclusao_parcela_aprovacao_preserva_guarda_uuid(self):
+        self._criar_tabela_guardas()
+        self.conn.execute(
+            "INSERT INTO fluxo_caixa (data, descricao, tipo, valor, categoria, metodo_pagamento) "
+            "VALUES ('03/11/2026', 'O.S. 21 - Cliente Exemplo [APROVACAO] [PIX]', 'ENTRADA', 60, 'ORDEM DE SERVICO', 'PIX')"
+        )
+        self.conn.execute(
+            "INSERT INTO operacoes_recebimento_os (os_id, etapa, operation_id, valor_total_cents, data_registro) "
+            "VALUES (21, 'APROVACAO', 'uuid-fixo-parcela', 6000, '03/11/2026')"
+        )
+        self.conn.commit()
+
+        with patch.object(financeiro_repository, "get_db_connection", self.conexao_teste):
+            financeiro_repository.excluir_lancamento_financeiro(1, "operador")
+
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM fluxo_caixa").fetchone()[0], 0)
+        self.assertEqual(
+            self.conn.execute("SELECT operation_id FROM operacoes_recebimento_os").fetchall(),
+            [("uuid-fixo-parcela",)],
+        )
+
     def test_cancelar_confirmacao_mantem_lancamento(self):
         self.conn.execute(
             "INSERT INTO fluxo_caixa (id, data, descricao, tipo, valor, categoria, metodo_pagamento) "

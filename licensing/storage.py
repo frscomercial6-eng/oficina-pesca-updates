@@ -92,6 +92,34 @@ class LicenseStorage:
         return self.read_json(self.challenge_path)
 
     def get_or_create_installation_id(self) -> str:
-        """Identidade estável da instalação (legada OFP-INST, decidida em E0)."""
+        """Identidade estável da instalação (legada OFP-INST, decidida em E0).
+
+        Prioridade:
+        1. Arquivo ``installation_id`` já gravado (persistente entre execuções).
+        2. ``installation_id`` do ``challenge.json`` (provisionado na ativação).
+        3. Geração legada via ``legacy_installation_key()`` (último recurso).
+        O valor gerado é gravado em arquivo para evitar não-determinismo do
+        uuid.getnode() entre reinicializações.
+        """
+        try:
+            if self.installation_path.exists():
+                valor = str(self.installation_path.read_text(encoding="utf-8").strip())
+                if valor:
+                    return valor
+        except Exception:
+            pass
+        try:
+            desafio = self.read_json(self.challenge_path)
+            inst_id = str(desafio.get("installation_id") or "").strip()
+            if inst_id:
+                self.installation_path.write_text(inst_id + "\n", encoding="utf-8")
+                return inst_id
+        except Exception:
+            pass
         from .machine_identity import legacy_installation_key
-        return legacy_installation_key()
+        valor = legacy_installation_key()
+        try:
+            self.installation_path.write_text(valor + "\n", encoding="utf-8")
+        except Exception:
+            pass
+        return valor

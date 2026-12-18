@@ -13,7 +13,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 DIV = "═" * 50
-VERSAO = "1.0.67"
+VERSAO = "1.0.68"
 APP_NAME = "Oficina_Pesca"
 ENTRY_SCRIPT = "login.py"
 INSTALLER_SCRIPT = "instalar.iss"
@@ -66,6 +66,7 @@ BUILD_ROOT = _resolver_diretorio_build()
 
 RESOURCE_SPECS = [
     ("assets", "assets"),
+    ("config_fiscal/acbr", "config_fiscal/acbr"),
     ("dados_oficina.py", "."),
     ("fundomenu.png", "."),
     ("LOGO.bmp", "."),
@@ -83,6 +84,7 @@ RESOURCE_SPECS = [
 
 INSTALLER_REQUIRED_SPECS = [
     ("config.json", "."),
+    ("config_fiscal/acbr", "config_fiscal/acbr"),
     ("iniciar_servidor.bat", "."),
     ("servidor.py", "."),
     ("Atualizador.exe", "."),
@@ -92,6 +94,7 @@ INSTALLER_REQUIRED_SPECS = [
 ]
 
 PORTABLE_REQUIRED_SPECS = [
+    ("config_fiscal/acbr", "config_fiscal/acbr"),
     ("templates", "templates"),
     ("static", "static"),
     ("assets", "assets"),
@@ -1015,7 +1018,7 @@ def _arquivos_sensiveis_assets(pasta_assets: str = "assets") -> list[str]:
         re.IGNORECASE,
     )
     padrao_config = re.compile(
-        rb'^\s*(?:client_secret|refresh_token|access_token|private_key|password|senha|secret)\s*=\s*[^\s#;]+',
+        rb'^[ \t]*(?:client_secret|refresh_token|access_token|private_key|password|senha|secret)[ \t]*=[ \t]*[^\s#;\r\n]+',
         re.MULTILINE | re.IGNORECASE,
     )
     for caminho in caminhos:

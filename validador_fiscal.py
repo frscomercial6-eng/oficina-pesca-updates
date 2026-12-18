@@ -100,33 +100,68 @@ def obter_cliente_por_id(cliente_id: int | None) -> dict[str, str] | None:
     }
 
 
+def _normalizar_nome_para_comparacao(nome: str) -> str:
+    """Normaliza nome para comparação Unicode case-insensitive confiável."""
+    import unicodedata
+    # NFD decompõe caracteres acentuados em base + diacrítico
+    # casefold() é mais agressivo que lower() para Unicode
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", str(nome or "").strip().casefold())
+        if unicodedata.category(ch) != "Mn"  # Remove marcas diacríticas
+    )
+
+
+def _normalizar_telefone_para_comparacao(telefone: str) -> str:
+    """Normaliza telefone removendo formatação."""
+    return "".join(ch for ch in str(telefone or "") if ch.isdigit())
+
+
 def obter_cliente_por_nome_telefone(nome: str, telefone: str = "") -> dict[str, str] | None:
-    nome_up = str(nome or "").strip().upper()
-    if not nome_up:
+    nome_clean = str(nome or "").strip()
+    if not nome_clean:
         return None
 
-    tel_dig = somente_digitos(telefone)
+    tel_dig = _normalizar_telefone_para_comparacao(telefone)
     tem_cpf = _tem_coluna_clientes("cpf_cnpj")
     campo_cpf = "COALESCE(cpf_cnpj, '')" if tem_cpf else "''"
 
+    # Normaliza o nome de busca para comparação posterior
+    nome_busca_norm = _normalizar_nome_para_comparacao(nome_clean)
+
     with get_db_connection() as conn:
         cur = conn.cursor()
+        
+        # Busca todos os clientes (tabela costuma ser pequena) e filtra em Python
+        # para comparação Unicode case-insensitive confiável
         if tel_dig:
             cur.execute(
                 f"""
                 SELECT COALESCE(nome,''), {campo_cpf}, COALESCE(cep,''), COALESCE(rua,''),
-                       COALESCE(numero,''), COALESCE(cidade,''), COALESCE(estado,'')
+                       COALESCE(numero,''), COALESCE(cidade,''), COALESCE(estado,''),
+                       COALESCE(telefone,'')
                 FROM clientes
-                WHERE UPPER(COALESCE(nome,'')) = ?
-                  AND REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(telefone,''), '(', ''), ')', ''), '-', ''), ' ', '') = ?
-                LIMIT 1
+                WHERE REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(telefone,''), '(', ''), ')', ''), '-', ''), ' ', '') = ?
                 """,
-                (nome_up, tel_dig),
+                (tel_dig,),
             )
-            row = cur.fetchone()
-            if row:
+        else:
+            cur.execute(
+                f"""
+                SELECT COALESCE(nome,''), {campo_cpf}, COALESCE(cep,''), COALESCE(rua,''),
+                       COALESCE(numero,''), COALESCE(cidade,''), COALESCE(estado,''),
+                       COALESCE(telefone,'')
+                FROM clientes
+                """
+            )
+        
+        rows = cur.fetchall()
+        
+        # Filtra candidatos com comparação Unicode confiável
+        for row in rows:
+            nome_candidato = str(row[0] or "").strip()
+            if _normalizar_nome_para_comparacao(nome_candidato) == nome_busca_norm:
                 return {
-                    "nome": str(row[0] or "").strip(),
+                    "nome": nome_candidato,
                     "cpf_cnpj": str(row[1] or "").strip(),
                     "cep": str(row[2] or "").strip(),
                     "rua": str(row[3] or "").strip(),
@@ -135,30 +170,7 @@ def obter_cliente_por_nome_telefone(nome: str, telefone: str = "") -> dict[str, 
                     "estado": str(row[6] or "").strip(),
                 }
 
-        cur.execute(
-            f"""
-            SELECT COALESCE(nome,''), {campo_cpf}, COALESCE(cep,''), COALESCE(rua,''),
-                   COALESCE(numero,''), COALESCE(cidade,''), COALESCE(estado,'')
-            FROM clientes
-            WHERE UPPER(COALESCE(nome,'')) = ?
-            LIMIT 1
-            """,
-            (nome_up,),
-        )
-        row = cur.fetchone()
-
-    if not row:
-        return None
-
-    return {
-        "nome": str(row[0] or "").strip(),
-        "cpf_cnpj": str(row[1] or "").strip(),
-        "cep": str(row[2] or "").strip(),
-        "rua": str(row[3] or "").strip(),
-        "numero": str(row[4] or "").strip(),
-        "cidade": str(row[5] or "").strip(),
-        "estado": str(row[6] or "").strip(),
-    }
+    return None
 
 
 def _ncm_produtos_por_id(produto_ids: list[int]) -> dict[int, str]:

@@ -227,6 +227,42 @@ def test_finalizacao_mista_troco_caixa_e_recuperacao(banco, tmp_path, monkeypatc
     assert "Venda #1" in texto_pdf(arquivo) and "Produto A" in texto_pdf(arquivo)
 
 
+@pytest.mark.parametrize(
+    ("pagamentos", "troco_esperado", "fluxo_esperado"),
+    [
+        ([{"metodo": "DINHEIRO", "valor": 110}], 10, [("DINHEIRO", 100)]),
+        ([{"metodo": "PIX", "valor": 100}], 0, [("PIX", 100)]),
+        ([{"metodo": "CARTAO", "valor": 100}], 0, [("CARTAO", 100)]),
+        ([{"metodo": "PIX", "valor": 60}, {"metodo": "DINHEIRO", "valor": 50}], 10,
+         [("PIX", 60), ("DINHEIRO", 40)]),
+        ([{"metodo": "DINHEIRO", "valor": 50}, {"metodo": "PIX", "valor": 60}], 10,
+         [("DINHEIRO", 40), ("PIX", 60)]),
+    ],
+)
+def test_troco_finalizado_consistente_por_forma_de_pagamento(
+    banco, pagamentos, troco_esperado, fluxo_esperado, monkeypatch
+):
+    monkeypatch.setattr(pdv.messagebox, "showinfo", lambda *_args, **_kwargs: None)
+    objeto = PDVFake()
+    objeto._pagamentos = pagamentos
+
+    objeto._finalizar_venda()
+
+    assert objeto._ultima_venda["total"] == 100
+    assert objeto._ultima_venda["total_pago"] == sum(item["valor"] for item in pagamentos)
+    assert objeto._ultima_venda["troco"] == troco_esperado
+    with sqlite3.connect(banco) as con:
+        assert con.execute("SELECT COUNT(*) FROM pdv_vendas").fetchone()[0] == 1
+        assert con.execute(
+            "SELECT metodo_pagamento, valor FROM fluxo_caixa ORDER BY id"
+        ).fetchall() == fluxo_esperado
+        documento = json.loads(
+            con.execute("SELECT dados_json FROM pdv_documentos_venda WHERE venda_id=1").fetchone()[0]
+        )
+    assert documento["troco"] == troco_esperado
+    assert documento["payments"] == pagamentos
+
+
 def test_estoque_alterado_aborta_venda_inteira(banco, mensagens):
     objeto = PDVFake(quantidade=7)
     objeto._finalizar_venda()

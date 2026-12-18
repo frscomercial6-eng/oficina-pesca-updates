@@ -34,7 +34,7 @@ from tkinter import ttk, messagebox, simpledialog, filedialog
 from datetime import datetime, timedelta
 from urllib.parse import quote_plus, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
-from util_recibo import concluir_entrega_os, obter_valor_pendente_os, salvar_recibo_com_dialogo
+from util_recibo import concluir_entrega_os, obter_valor_pendente_os, registrar_devolucao_reprovada, salvar_recibo_com_dialogo, salvar_recibo_devolucao_com_dialogo
 from core.financeiro.calculos import parse_monetario
 from version_info import VERSION
 from config import (
@@ -101,6 +101,7 @@ from config import (
     obter_chave_instalacao,
     obter_chave_instalacao_frs,
     ativar_licenca,
+    agendar_sincronizacao_email_oficina_central,
     diagnosticar_chave_licenca,
     obter_modo_operacao,
     URL_APP_CELULAR_PUBLICA,
@@ -122,12 +123,25 @@ from config import (
 )
 from reforma_tributaria import garantir_estrutura_reforma_tributaria
 from core.modulos import obter_modulos_habilitados
-from core.licenca import obter_info_licenca_visual
+from core.licenca import obter_info_licenca_status, obter_info_licenca_visual
+from core.logistica.acesso import (
+    MENSAGEM_LICENCA_FISCAL_INATIVA,
+    licenca_fiscal_permitida,
+    pode_exibir_interface_fiscal_visual,
+    exigir_licenca_fiscal,
+    licenca_fiscal_validada,
+    LicencaFiscalInativa,
+)
 from core.sincronizacao import checar_status_firebase
 from core.i18n import set_default_locale, t  # noqa: E402
 from shutdown_utils import fechar_sistema
 from status_os import STATUS_AGUARDANDO_ORCAMENTO, STATUS_ORCAMENTO
 from configuracao_fiscal import ConfiguracaoFiscal, carregar_configuracao_fiscal, salvar_configuracao_fiscal, inicializar_motor_fiscal, verificar_status_motor_fiscal
+from core.fiscal.seguranca import validar_certificado_a1
+from fornecedor_ui import FrmFornecedores, FrmFornecedoresProduto
+from core.fornecedores.migration import garantir_estrutura_fornecedores
+from core.acompanhamento_os_service import MARCO_AVISO_75, MARCO_ALERTA_90, obter_acompanhamentos_ativos, obter_acompanhamentos_finalizados, calcular_dias_efetivos
+from core.ncm_assistente import buscar_ncm
 
 logger = get_logger(__name__)
 STATUS_ORCAMENTO_SQL = f"('{STATUS_ORCAMENTO}')"
@@ -188,9 +202,18 @@ def verificar_e_criar_tabelas():
                 )
             """)
             garantir_estrutura_reforma_tributaria(cursor)
-            # Não altera schema existente do cliente em runtime.
-            # Apenas garante criação inicial quando não há tabela.
+            # Aditivo/idempotente: garante a coluna ncm também em bancos
+            # criados sem ela (ex.: inicializados só por config.py), sem
+            # recriar a tabela ou alterar dados existentes.
+            cursor.execute("PRAGMA table_info(produtos)")
+            colunas_produtos = {str(row[1] or "").lower() for row in cursor.fetchall()}
+            if "ncm" not in colunas_produtos:
+                cursor.execute("ALTER TABLE produtos ADD COLUMN ncm VARCHAR(8)")
             conn.commit()
+        try:
+            garantir_estrutura_fornecedores()
+        except Exception as exc_fornec:
+            logger.exception("Erro ao garantir estrutura de fornecedores: %s", exc_fornec)
         logger.info("Tabelas verificadas e prontas.")
     except Exception as e:
         logger.exception("Erro ao criar tabelas de produtos: %s", e)
@@ -209,8 +232,11 @@ def _obter_info_licenca_visual(role: str = "") -> tuple[str, str]:
 class FrmProdutos(ctk.CTkToplevel):
     def __init__(self, master):
         super().__init__(master)
-        self.title("Estoque e Margem de Lucro")
-        self.geometry("1100x700") 
+        self._produto_em_edicao = None
+        self._produto_selecionado_id = None
+        self.title(t("estoque_titulo", default="Estoque"))
+        self.geometry("1100x700")
+        self.minsize(860, 520)
         self._aplicar_maximizacao()
         self.after(120, self._aplicar_maximizacao)
         
@@ -222,67 +248,97 @@ class FrmProdutos(ctk.CTkToplevel):
 
         ctk.CTkLabel(self, text=t("ui_gest_o_de_estoque_e_margem"), font=("Arial", 22, "bold")).pack(pady=15)
 
-        f_busca = ctk.CTkFrame(self)
-        f_busca.pack(pady=(0, 8), padx=20, fill="x")
+        # Barra superior (layout aprovado): pesquisa compacta + Buscar e todas
+        # as ações do produto na mesma região, sem cortes. Os mesmos widgets/
+        # callbacks da antiga barra inferior foram apenas reposicionados.
+        f_topo = ctk.CTkFrame(self)
+        f_topo.pack(pady=(0, 4), padx=12, fill="x")
         self.ent_busca_estoque = ctk.CTkEntry(
-            f_busca,
+            f_topo,
             placeholder_text=t("ui_buscar_por_nome_ncm_ou_compatibilidade"),
-            width=420,
+            width=200,
         )
-        self.ent_busca_estoque.pack(side="left", padx=(8, 8), pady=8, fill="x", expand=True)
+        self.ent_busca_estoque.pack(side="left", padx=(8, 4), pady=8)
         self.ent_busca_estoque.bind("<Return>", lambda _e: self.carregar_dados())
-        ctk.CTkButton(
-            f_busca,
+        self.btn_buscar = ctk.CTkButton(
+            f_topo,
             text=t("ui_buscar"),
             fg_color="#2980b9",
-            width=120,
+            width=85,
             command=self.carregar_dados,
-        ).pack(side="left", padx=(0, 8), pady=8)
+        )
+        self.btn_buscar.pack(side="left", padx=4, pady=8)
+        self.btn_editar = ctk.CTkButton(f_topo, text=t("btn_editar"), fg_color="#2980b9", width=90, command=self.editar_produto)
+        self.btn_editar.pack(side="left", padx=4, pady=8)
+        self.btn_salvar = ctk.CTkButton(f_topo, text=t("btn_salvar"), fg_color="green", width=90, command=self.salvar_produto)
+        self.btn_salvar.pack(side="left", padx=4, pady=8)
+        self.btn_novo = ctk.CTkButton(f_topo, text=t("btn_novo", default="Novo"), fg_color="#566573", width=85, command=self._limpar_formulario_produto)
+        self.btn_novo.pack(side="left", padx=4, pady=8)
+        self.btn_fornecedores = ctk.CTkButton(f_topo, text=t("btn_fornecedores"), fg_color="#8e44ad", width=120, command=self.abrir_fornecedores_produto)
+        self.btn_fornecedores.pack(side="left", padx=4, pady=8)
+        self.btn_excluir = ctk.CTkButton(f_topo, text=t("btn_excluir"), fg_color="red", width=90, command=self.excluir_produto)
+        self.btn_excluir.pack(side="left", padx=4, pady=8)
+
+        f_status = ctk.CTkFrame(self, fg_color="transparent")
+        f_status.pack(pady=(0, 2), padx=20, fill="x")
+        self.lbl_selecao = ctk.CTkLabel(
+            f_status,
+            text=t("estoque_status_nenhum", default="Nenhum produto selecionado"),
+            font=("Arial", 11),
+        )
+        self.lbl_selecao.pack(side="right", padx=8)
         
         # --- CAMPOS DE ENTRADA ---
-        f_inputs = ctk.CTkFrame(self)
-        f_inputs.pack(pady=10, padx=20, fill="x")
+        # Linha superior: Nome do Produto (grande), Compatibilidade, NCM
+        f_top = ctk.CTkFrame(self)
+        f_top.pack(pady=(0, 4), padx=20, fill="x")
+        f_top.grid_columnconfigure(0, weight=1)
 
-        self.ent_nome = ctk.CTkEntry(f_inputs, placeholder_text=t("ui_nome_do_produto"), width=250)
-        self.ent_nome.grid(row=0, column=0, padx=5, pady=5)
+        self.ent_nome = ctk.CTkEntry(f_top, placeholder_text=t("ui_nome_do_produto"))
+        self.ent_nome.grid(row=0, column=0, padx=5, pady=5, sticky="ew")
+        self.ent_nome.bind("<FocusOut>", self._on_nome_focus_out)
 
-        self.ent_compat = ctk.CTkEntry(f_inputs, placeholder_text=t("ui_compatibilidade_1"), width=170)
+        self.ent_compat = ctk.CTkEntry(f_top, placeholder_text=t("ui_compatibilidade_1"), width=220)
         self.ent_compat.grid(row=0, column=1, padx=5, pady=5)
 
-        self.ent_ncm = ctk.CTkEntry(f_inputs, placeholder_text=t("ui_ncm_8_d_gitos"), width=130)
+        self.ent_ncm = ctk.CTkEntry(f_top, placeholder_text=t("ui_ncm_8_d_gitos"), width=130)
         self.ent_ncm.grid(row=0, column=2, padx=5, pady=5)
 
-        self.ent_custo = ctk.CTkEntry(f_inputs, placeholder_text=t("ui_r_custo_1"), width=90)
-        self.ent_custo.grid(row=0, column=3, padx=5, pady=5)
+        # Linha inferior: Preços e Quantidades - todos alinhados à esquerda, larguras fixas
+        f_bottom = ctk.CTkFrame(self)
+        f_bottom.pack(pady=(0, 4), padx=20, fill="x")
 
-        # NOVO CAMPO: % Margem
-        self.ent_margem = ctk.CTkEntry(f_inputs, placeholder_text=t("ui_margem"), width=90)
-        self.ent_margem.grid(row=0, column=4, padx=5, pady=5)
-        # Ao digitar na margem, ele pode calcular a venda automaticamente
+        # Preço de Custo
+        self.ent_custo = ctk.CTkEntry(f_bottom, placeholder_text=t("ui_r_custo_1"), width=90)
+        self.ent_custo.pack(side="left", padx=(0, 8), pady=5)
+
+        # Margem de Venda
+        self.ent_margem = ctk.CTkEntry(f_bottom, placeholder_text=t("ui_margem"), width=100)
+        self.ent_margem.pack(side="left", padx=(0, 8), pady=5)
         self.ent_margem.bind("<KeyRelease>", self.calcular_venda_por_margem)
 
-        self.ent_venda = ctk.CTkEntry(f_inputs, placeholder_text=t("ui_r_venda_1"), width=90)
-        self.ent_venda.grid(row=0, column=5, padx=5, pady=5)
+        # Preço de Venda
+        self.ent_venda = ctk.CTkEntry(f_bottom, placeholder_text=t("ui_r_venda_1"), width=110)
+        self.ent_venda.pack(side="left", padx=(0, 8), pady=5)
 
-        self.ent_qtd = ctk.CTkEntry(f_inputs, placeholder_text=t("ui_qtd_1"), width=60)
-        self.ent_qtd.grid(row=0, column=6, padx=5, pady=5)
+        # Quantidade
+        self.ent_qtd = ctk.CTkEntry(f_bottom, placeholder_text=t("ui_qtd_1"), width=80)
+        self.ent_qtd.pack(side="left", padx=(0, 8), pady=5)
 
-        self.ent_qtd_min = ctk.CTkEntry(f_inputs, placeholder_text=t("ui_qtd_min_3"), width=90)
-        self.ent_qtd_min.grid(row=0, column=7, padx=5, pady=5)
+        # Quantidade Mínima (unitária)
+        self.ent_qtd_min = ctk.CTkEntry(f_bottom, placeholder_text=t("ui_qtd_min_3"), width=100)
+        self.ent_qtd_min.pack(side="left", padx=(0, 8), pady=5)
         self.ent_qtd_min.insert(0, "3")
 
+        # Botão IBS/CBS
         self.btn_reforma = ctk.CTkButton(
-            f_inputs,
+            f_bottom,
             text=t("ui_ibs_cbs"),
             fg_color="#566573",
             width=100,
             command=self._alternar_painel_reforma_tributaria,
         )
-        self.btn_reforma.grid(row=0, column=8, padx=5)
-
-        # BOTÕES
-        ctk.CTkButton(f_inputs, text=t("btn_salvar"), fg_color="green", width=100, command=self.salvar_produto).grid(row=0, column=9, padx=5)
-        ctk.CTkButton(f_inputs, text=t("btn_excluir"), fg_color="red", width=100, command=self.excluir_produto).grid(row=0, column=10, padx=5)
+        self.btn_reforma.pack(side="left", padx=(0, 8), pady=5)
 
         self.frame_reforma = ctk.CTkFrame(self, fg_color="#1f2a38", corner_radius=16)
         self.frame_reforma.pack(fill="x", padx=20, pady=(0, 8))
@@ -335,6 +391,7 @@ class FrmProdutos(ctk.CTkToplevel):
         self.tabela.pack(pady=20, padx=20, fill="both", expand=True)
 
         self.tabela.bind("<Double-1>", self.selecionar_produto)
+        self.tabela.bind("<<TreeviewSelect>>", self._ao_selecionar_linha)
         self.carregar_dados()
 
         self.protocol("WM_DELETE_WINDOW", self.destroy)
@@ -382,6 +439,172 @@ class FrmProdutos(ctk.CTkToplevel):
             # Durante digitação parcial, apenas ignora valores inválidos temporários.
             return
 
+    def _atualizar_status_selecao(self, texto=None):
+        lbl = getattr(self, "lbl_selecao", None)
+        if lbl is None:
+            return
+        if texto is None:
+            texto = t("estoque_status_nenhum", default="Nenhum produto selecionado")
+        try:
+            lbl.configure(text=texto)
+        except Exception:
+            pass
+
+    def _ao_selecionar_linha(self, _event=None):
+        try:
+            selecao = self.tabela.selection()
+            if not selecao:
+                self._produto_selecionado_id = None
+                self._atualizar_status_selecao()
+                return
+            item = self.tabela.item(selecao[0], "values")
+            if not item:
+                return
+            self._produto_selecionado_id = int(item[0])
+            nome = str(item[1] or "")
+            self._atualizar_status_selecao(
+                t("estoque_status_selecionado", default="Selecionado: {nome}").format(nome=nome)
+            )
+        except Exception:
+            pass
+
+    def _limpar_formulario_produto(self):
+        """Cancela a edição e limpa o formulário para um novo cadastro."""
+        self._produto_em_edicao = None
+        self._produto_selecionado_id = None
+        for attr in (
+            "ent_nome", "ent_compat", "ent_ncm", "ent_custo", "ent_margem",
+            "ent_venda", "ent_qtd", "ent_aliquota_ibs", "ent_aliquota_cbs",
+            "ent_valor_ibs", "ent_valor_cbs", "ent_reforma_json",
+        ):
+            campo = getattr(self, attr, None)
+            if campo is not None:
+                try:
+                    campo.delete(0, "end")
+                except Exception:
+                    pass
+        qtd_min = getattr(self, "ent_qtd_min", None)
+        if qtd_min is not None:
+            try:
+                qtd_min.delete(0, "end")
+                qtd_min.insert(0, "3")
+            except Exception:
+                pass
+        if getattr(self, "_reforma_visivel", False):
+            alternar = getattr(self, "_alternar_painel_reforma_tributaria", None)
+            if callable(alternar):
+                alternar()
+        atualizar_status = getattr(self, "_atualizar_status_selecao", None)
+        if callable(atualizar_status):
+            atualizar_status()
+
+    def editar_produto(self):
+        selecao = self.tabela.selection()
+        if not selecao:
+            messagebox.showwarning(
+                t("estoque_tit_atencao", default="Atenção"),
+                t("estoque_msg_selecione_editar", default="Selecione um produto na tabela para editar."),
+                parent=self,
+            )
+            return
+        item = self.tabela.item(selecao[0], "values")
+        if not item:
+            return
+        try:
+            produto_id = int(item[0])
+        except (TypeError, ValueError):
+            messagebox.showwarning(
+                t("estoque_tit_atencao", default="Atenção"),
+                t("estoque_msg_produto_nao_encontrado", default="Produto não encontrado."),
+                parent=self,
+            )
+            return
+
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                colunas = self._colunas_produtos(cursor)
+                # Colunas fiscais opcionais: bancos antigos podem não tê-las.
+                sel_ncm = "COALESCE(ncm, '') as ncm" if "ncm" in colunas else "'' as ncm"
+                sel_compat = "COALESCE(compatibilidade, '') as compatibilidade" if "compatibilidade" in colunas else "'' as compatibilidade"
+                sel_qmin = "COALESCE(quantidade_minima, 3) as quantidade_minima" if "quantidade_minima" in colunas else "3 as quantidade_minima"
+                sel_aliq_ibs = "COALESCE(aliquota_ibs, 0) as aliquota_ibs" if "aliquota_ibs" in colunas else "0 as aliquota_ibs"
+                sel_aliq_cbs = "COALESCE(aliquota_cbs, 0) as aliquota_cbs" if "aliquota_cbs" in colunas else "0 as aliquota_cbs"
+                sel_val_ibs = "COALESCE(valor_ibs, 0) as valor_ibs" if "valor_ibs" in colunas else "0 as valor_ibs"
+                sel_val_cbs = "COALESCE(valor_cbs, 0) as valor_cbs" if "valor_cbs" in colunas else "0 as valor_cbs"
+                sel_reforma = "COALESCE(reforma_tributaria_json, '{}') as reforma_tributaria_json" if "reforma_tributaria_json" in colunas else "'{}' as reforma_tributaria_json"
+                cursor.execute(
+                    f"SELECT nome, preco_custo, preco_venda, estoque, {sel_ncm}, {sel_compat}, "
+                    f"{sel_qmin}, {sel_aliq_ibs}, {sel_aliq_cbs}, {sel_val_ibs}, {sel_val_cbs}, {sel_reforma} "
+                    "FROM produtos WHERE id = ?",
+                    (produto_id,),
+                )
+                row = cursor.fetchone()
+        except Exception as exc:
+            logger.exception("Erro ao carregar produto para edição: %s", exc)
+            messagebox.showerror(
+                t("estoque_tit_erro", default="Erro"),
+                t("estoque_msg_erro_inesperado", default="Erro inesperado: {erro}").format(erro=exc),
+                parent=self,
+            )
+            return
+        if not row:
+            messagebox.showwarning(
+                t("estoque_tit_atencao", default="Atenção"),
+                t("estoque_msg_produto_nao_encontrado", default="Produto não encontrado."),
+                parent=self,
+            )
+            return
+        (nome, preco_custo, preco_venda, estoque, ncm, compatibilidade,
+         qtd_min, aliq_ibs, aliq_cbs, val_ibs, val_cbs, reforma_json) = row
+
+        self._produto_em_edicao = produto_id
+        self._produto_selecionado_id = produto_id
+        self.ent_nome.delete(0, "end")
+        self.ent_nome.insert(0, str(nome or ""))
+        self.ent_compat.delete(0, "end")
+        self.ent_compat.insert(0, str(compatibilidade or ""))
+        self.ent_ncm.delete(0, "end")
+        self.ent_ncm.insert(0, str(ncm or ""))
+        self.ent_custo.delete(0, "end")
+        self.ent_custo.insert(0, f"{float(preco_custo or 0):.2f}")
+        self.ent_margem.delete(0, "end")
+        custo_num = float(preco_custo or 0)
+        if custo_num > 0:
+            margem_num = ((float(preco_venda or 0) - custo_num) / custo_num * 100)
+            self.ent_margem.insert(0, f"{margem_num:.2f}")
+        self.ent_venda.delete(0, "end")
+        self.ent_venda.insert(0, f"{float(preco_venda or 0):.2f}")
+        self.ent_qtd.delete(0, "end")
+        self.ent_qtd.insert(0, str(estoque or 0))
+        self.ent_qtd_min.delete(0, "end")
+        self.ent_qtd_min.insert(0, str(qtd_min or 3))
+        if hasattr(self, "ent_aliquota_ibs"):
+            self.ent_aliquota_ibs.delete(0, "end")
+            self.ent_aliquota_ibs.insert(0, f"{float(aliq_ibs or 0):.2f}")
+        if hasattr(self, "ent_aliquota_cbs"):
+            self.ent_aliquota_cbs.delete(0, "end")
+            self.ent_aliquota_cbs.insert(0, f"{float(aliq_cbs or 0):.2f}")
+        if hasattr(self, "ent_valor_ibs"):
+            self.ent_valor_ibs.delete(0, "end")
+            self.ent_valor_ibs.insert(0, f"{float(val_ibs or 0):.2f}")
+        if hasattr(self, "ent_valor_cbs"):
+            self.ent_valor_cbs.delete(0, "end")
+            self.ent_valor_cbs.insert(0, f"{float(val_cbs or 0):.2f}")
+        if hasattr(self, "ent_reforma_json"):
+            self.ent_reforma_json.delete(0, "end")
+            self.ent_reforma_json.insert(0, str(reforma_json or "{}"))
+
+        atualizar_status = getattr(self, "_atualizar_status_selecao", None)
+        if callable(atualizar_status):
+            atualizar_status(
+                t("estoque_status_editando", default="Editando: {nome}").format(nome=str(nome or ""))
+            )
+        try:
+            self.ent_nome.focus_set()
+        except Exception:
+            pass
+
     def _colunas_produtos(self, cursor):
         cursor.execute("PRAGMA table_info(produtos)")
         return {str(row[1] or "").lower() for row in cursor.fetchall()}
@@ -394,14 +617,22 @@ class FrmProdutos(ctk.CTkToplevel):
             self.frame_reforma.pack_forget()
 
     def salvar_produto(self):
-        # 1. Pega o nome e remove espaços extras
-        nome = self.ent_nome.get().upper().strip()
-        
-        if not nome:
-            messagebox.showwarning("Atenção", "O nome do produto é obrigatório!")
+        # Guard contra duplo clique / chamada duplicada
+        if getattr(self, "_salvando_produto", False):
             return
-
+        self._salvando_produto = True
         try:
+            # 1. Pega o nome e remove espaços extras
+            nome = self.ent_nome.get().upper().strip()
+        
+            if not nome:
+                messagebox.showwarning(
+                    t("estoque_tit_atencao", default="Atenção"),
+                    t("estoque_msg_nome_obrigatorio", default="O nome do produto é obrigatório!"),
+                    parent=self,
+                )
+                return
+
             # 2. Limpa os valores (troca vírgula por ponto e ignora espaços)
             custo_txt = self.ent_custo.get().replace(",", ".").strip()
             margem_txt = self.ent_margem.get().replace(",", ".").strip()
@@ -431,11 +662,13 @@ class FrmProdutos(ctk.CTkToplevel):
             if v == 0 and m > 0 and c > 0:
                 v = c + (c * (m / 100))
 
-            # 5. Salva no Banco de Dados
+            # 5. Salva no Banco de Dados (UPDATE se em edição, INSERT caso contrário)
+            produto_em_edicao = getattr(self, "_produto_em_edicao", None)
             with get_db_connection() as conn:
                 cursor = conn.cursor()
                 garantir_estrutura_reforma_tributaria(cursor)
                 colunas = self._colunas_produtos(cursor)
+
                 campos = ["nome", "preco_custo", "preco_venda", "estoque"]
                 valores = [nome, c, v, q]
 
@@ -464,27 +697,53 @@ class FrmProdutos(ctk.CTkToplevel):
                     campos.append("reforma_tributaria_json")
                     valores.append(reforma_json or "{}")
 
-                placeholders = ", ".join(["?"] * len(campos))
-                cursor.execute(
-                    f"INSERT INTO produtos ({', '.join(campos)}) VALUES ({placeholders})",
-                    valores,
-                )
+                if produto_em_edicao:
+                    set_clause = ", ".join(f"{campo} = ?" for campo in campos)
+                    cursor.execute(
+                        f"UPDATE produtos SET {set_clause} WHERE id = ?",
+                        (*valores, int(produto_em_edicao)),
+                    )
+                else:
+                    placeholders = ", ".join(["?"] * len(campos))
+                    cursor.execute(
+                        f"INSERT INTO produtos ({', '.join(campos)}) VALUES ({placeholders})",
+                        valores,
+                    )
                 conn.commit()
+                self._produto_em_edicao = None
             
             # 6. Atualiza a lista e limpa os campos
             self.carregar_dados()
-            for e in [self.ent_nome, self.ent_compat, self.ent_ncm, self.ent_custo, self.ent_margem, self.ent_venda, self.ent_qtd, self.ent_qtd_min, self.ent_aliquota_ibs, self.ent_aliquota_cbs, self.ent_valor_ibs, self.ent_valor_cbs, self.ent_reforma_json]:
-                e.delete(0, 'end')
-            self.ent_qtd_min.insert(0, "3")
-            if getattr(self, "_reforma_visivel", False):
-                self._alternar_painel_reforma_tributaria()
-            
-            messagebox.showinfo("Sucesso", "Produto guardado com sucesso!")
+            limpar = getattr(self, "_limpar_formulario_produto", None)
+            if callable(limpar):
+                limpar()
+            else:
+                for e in [self.ent_nome, self.ent_compat, self.ent_ncm, self.ent_custo, self.ent_margem, self.ent_venda, self.ent_qtd, self.ent_qtd_min, self.ent_aliquota_ibs, self.ent_aliquota_cbs, self.ent_valor_ibs, self.ent_valor_cbs, self.ent_reforma_json]:
+                    e.delete(0, 'end')
+                self.ent_qtd_min.insert(0, "3")
+                if getattr(self, "_reforma_visivel", False):
+                    self._alternar_painel_reforma_tributaria()
+
+            messagebox.showinfo(
+                t("estoque_tit_sucesso", default="Sucesso"),
+                t("estoque_msg_salvo", default="Produto salvo com sucesso!"),
+                parent=self,
+            )
 
         except ValueError:
-            messagebox.showerror("Erro", "Nos campos de Custo, Margem, Venda e Qtd, use apenas números!")
+            messagebox.showerror(
+                t("estoque_tit_erro", default="Erro"),
+                t("estoque_msg_erro_numerico", default="Nos campos de Custo, Margem, Venda e Qtd, use apenas números!"),
+                parent=self,
+            )
         except Exception as e:
-            messagebox.showerror("Erro", f"Erro inesperado: {e}")
+            messagebox.showerror(
+                t("estoque_tit_erro", default="Erro"),
+                t("estoque_msg_erro_inesperado", default="Erro inesperado: {erro}").format(erro=e),
+                parent=self,
+            )
+        finally:
+            self._salvando_produto = False
 
     def carregar_dados(self):
         for i in self.tabela.get_children(): self.tabela.delete(i)
@@ -553,13 +812,28 @@ class FrmProdutos(ctk.CTkToplevel):
     def excluir_produto(self):
         sel = self.tabela.selection()
         if not sel: return
-        if messagebox.askyesno("Confirmar", "Excluir produto?"):
-            id_p = self.tabela.item(sel[0], "values")[0]
+        item = self.tabela.item(sel[0], "values")
+        nome_produto = str(item[1] or "") if item and len(item) > 1 else ""
+        if messagebox.askyesno(
+            t("estoque_tit_confirmar", default="Confirmar"),
+            t("estoque_msg_excluir_confirmar", default="Excluir o produto \"{nome}\"?").format(nome=nome_produto),
+            parent=self,
+        ):
+            id_p = item[0]
             with get_db_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("DELETE FROM produtos WHERE id = ?", (id_p,))
                 conn.commit()
+            if getattr(self, "_produto_em_edicao", None) is not None:
+                try:
+                    if int(self._produto_em_edicao) == int(id_p):
+                        self._produto_em_edicao = None
+                except (TypeError, ValueError):
+                    pass
             self.carregar_dados()
+            atualizar_status = getattr(self, "_atualizar_status_selecao", None)
+            if callable(atualizar_status):
+                atualizar_status()
 
     def selecionar_produto(self, event):
         selecao = self.tabela.selection()
@@ -571,6 +845,81 @@ class FrmProdutos(ctk.CTkToplevel):
             self.after(200, lambda: self.destroy())
             # item[1] é o nome, item[3] é o preço de venda
             self.master.adicionar_item_ao_orcamento(item[1], float(item[3]))
+
+    def _buscar_ncm_em_segundo_produto(self, nome: str):
+        """Busca sugestões de NCM para o nome do produto."""
+        return buscar_ncm(nome, permitir_multiplo=True, modo="inteligente")
+
+    def _on_nome_focus_out(self, event=None):
+        """Ao sair do campo nome, sugere NCM automaticamente se houver correspondência única confiável."""
+        nome = str(self.ent_nome.get() or "").strip()
+        ncm_atual = str(self.ent_ncm.get() or "").strip()
+
+        if not nome:
+            return
+
+        # Se NCM já preenchido manualmente, preserva
+        if ncm_atual:
+            return
+
+        resultados = self._buscar_ncm_em_segundo_produto(nome)
+
+        if not resultados:
+            return
+
+        # Filtra resultados com confiança suficiente (>= 0.8)
+        bons = [r for r in resultados if r.get("confianca", 0) >= 0.8]
+
+        if len(bons) == 1:
+            # Correspondência única confiável: preenche automaticamente sem confirmação
+            self.ent_ncm.delete(0, "end")
+            self.ent_ncm.insert(0, bons[0]["codigo"])
+        else:
+            # Múltiplas opções ou baixa confiança: apresenta alternativas ao operador
+            alternativas = "\n".join(
+                f"{r.get('codigo_formatado', r.get('codigo', ''))} - {r.get('descricao', '')}"
+                for r in resultados[:5]
+            )
+            messagebox.showinfo(
+                t("msg_titulo_alternativas_ncm", default="Alternativas de NCM"),
+                t(
+                    "msg_ncm_multiplas_opcoes",
+                    default="Foram encontradas múltiplas opções de NCM para '{nome}':\n\n{alternativas}\n\nSelecione a mais adequada manualmente.",
+                ).format(nome=nome, alternativas=alternativas),
+                parent=self,
+            )
+
+    def abrir_fornecedores_produto(self):
+        selecao = self.tabela.selection()
+        produto_id = None
+        produto_nome = ""
+        if selecao:
+            item = self.tabela.item(selecao[0], "values")
+            if item:
+                try:
+                    produto_id = int(item[0])
+                    produto_nome = str(item[1] or "")
+                except (TypeError, ValueError, IndexError):
+                    produto_id = None
+        if produto_id is None:
+            em_edicao = getattr(self, "_produto_em_edicao", None)
+            if em_edicao is not None:
+                produto_id = int(em_edicao)
+                nome_campo = getattr(self, "ent_nome", None)
+                produto_nome = str(nome_campo.get() or "").strip() if nome_campo is not None else ""
+        if produto_id is None:
+            messagebox.showwarning(
+                t("btn_fornecedores", default="Fornecedores"),
+                t("estoque_msg_selecione_fornecedores", default="Selecione um produto na tabela para gerenciar os fornecedores."),
+                parent=self,
+            )
+            return
+        try:
+            garantir_estrutura_fornecedores()
+        except Exception as exc_fornec:
+            logger.exception("Falha ao garantir estrutura de fornecedores: %s", exc_fornec)
+        role = str(getattr(self.master, "role", getattr(self, "role", "VENDEDOR"))).upper()
+        FrmFornecedoresProduto(self, produto_id=produto_id, produto_nome=produto_nome, role=role)
 
 
 class FrmCadastroUsuarios(ctk.CTkToplevel):
@@ -963,6 +1312,10 @@ class FrmDadosOficina(ctk.CTkToplevel):
         self._restauro_thread = None
         self._restauro_fechar = False
         self._status_motor_fiscal_ativo = None
+        self._status_frete_polling_ativo = False
+        self._status_frete_polling_vezes = 0
+        self._status_frete_ultima_atualizacao = 0.0
+        self.bind("<FocusIn>", self._on_foco_dados_oficina, add="+")
         self.title("Dados da Oficina")
         self.geometry("980x760")
         self.resizable(True, True)
@@ -1123,31 +1476,144 @@ class FrmDadosOficina(ctk.CTkToplevel):
         self.lbl_status_backup.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10)
         linha += 1
 
+        ctk.CTkFrame(form, height=2, fg_color="#2e4a6a").grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(8, 4))
+        linha += 1
+        self._licenca_comercial = None
+        self._status_frete_em_execucao = False
+        _titulo_frete = t("dados_frete_titulo", default="Credenciais de frete (FRS Logística)")
+        self._lbl_titulo_frete = ctk.CTkLabel(
+            form,
+            text=_titulo_frete + "   •   verificando licença...",
+            anchor="w",
+            text_color="#3498db",
+            font=("Arial", 13, "bold"),
+        )
+        self._lbl_titulo_frete.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 4))
+        linha += 1
+        self._lbl_status_frete: dict = {}
+        self._btn_conectar_frete: dict = {}
+        # SuperFrete é o único provedor de frete apresentado ao cliente.
+        # Melhor Envio permanece preservado internamente (não mostrado aqui).
+        for _prov_frete, _nome_frete in (("superfrete", "SuperFrete"),):
+            _frame_provedor = ctk.CTkFrame(form, fg_color="#253446", corner_radius=6)
+            _frame_provedor.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 4))
+            _frame_provedor.grid_columnconfigure(1, weight=1)
+
+            ctk.CTkLabel(_frame_provedor, text=_nome_frete, text_color="#ecf0f1", font=("Arial", 12, "bold")).grid(
+                row=0, column=0, sticky="w", padx=(12, 8), pady=8
+            )
+
+            _lbl_status = ctk.CTkLabel(_frame_provedor, text="—", text_color="#f1c40f", font=("Arial", 11))
+            _lbl_status.grid(row=0, column=1, sticky="e", padx=8, pady=8)
+            self._lbl_status_frete[_prov_frete] = _lbl_status
+
+            _btn_conectar = ctk.CTkButton(_frame_provedor, text=t("log_con_btn_conectar", default="Conectar {provedor}").format(provedor=_nome_frete), width=140, fg_color="#2980b9", state="disabled", command=lambda p=_prov_frete: self._conectar_frete_dados(p))
+            _btn_conectar.grid(row=0, column=2, sticky="e", padx=(8, 12), pady=8)
+            self._btn_conectar_frete[_prov_frete] = _btn_conectar
+
+            linha += 1
+        self._atualizar_status_frete_dados()
+
         ctk.CTkFrame(form, height=2, fg_color="#2e4a6a").grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(8, 6))
         linha += 1
-        ctk.CTkLabel(form, text=t("ui_configura_o_fiscal_acbr"), anchor="w", text_color="#64b5f6", font=("Arial", 13, "bold")).grid(
+        ctk.CTkLabel(form, text="Configuração Fiscal", anchor="w", text_color="#64b5f6", font=("Arial", 13, "bold")).grid(
             row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
         )
         linha += 1
 
-        ctk.CTkButton(
-            form,
-            text=t("ui_configurar_acbr"),
-            width=220,
+        # --- Modalidade Fiscal ---
+        ctk.CTkLabel(form, text="Modalidade Fiscal", anchor="w", text_color="orange", font=("Arial", 13, "bold")).grid(
+            row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(8, 4)
+        )
+        linha += 1
+        ctk.CTkLabel(form, text="Escolha como deseja emitir notas fiscais:", anchor="w", text_color="#94a3b8", font=("Arial", 10)).grid(
+            row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6)
+        )
+        linha += 1
+
+        self.var_modalidade_emissao = ctk.StringVar(value="portais")
+        self.frame_modalidade_botoes = ctk.CTkFrame(form, fg_color="transparent")
+        self.frame_modalidade_botoes.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 8))
+        self.frame_modalidade_botoes.grid_columnconfigure((0, 1), weight=1)
+
+        self.btn_modalidade_acbr = ctk.CTkButton(
+            self.frame_modalidade_botoes,
+            text="Com certificado digital",
+            height=70,
             fg_color="#1f6aa5",
             hover_color="#1a5a8b",
             font=("Arial", 12, "bold"),
-            command=self.abrir_configuracao_instalacao_acbr,
-        ).grid(row=linha, column=0, sticky="w", padx=10, pady=(0, 8))
+            text_color="white",
+            command=lambda: self._selecionar_modalidade_emissao("acbr"),
+        )
+        self.btn_modalidade_acbr.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+
+        self.btn_modalidade_portais = ctk.CTkButton(
+            self.frame_modalidade_botoes,
+            text="Sem certificado digital",
+            height=70,
+            fg_color="#27ae60",
+            hover_color="#1f8d4d",
+            font=("Arial", 12, "bold"),
+            text_color="white",
+            command=lambda: self._selecionar_modalidade_emissao("portais"),
+        )
+        self.btn_modalidade_portais.grid(row=0, column=1, sticky="ew", padx=(5, 0))
         linha += 1
 
-        ctk.CTkLabel(form, text=t("ui_modalidade_fiscal"), anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
-            row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
-        )
+        # Aviso de licença necessária para ACBr/Central (só quando a modalidade é
+        # Com certificado mas não há licença válida; não apaga nenhum dado)
+        self.frame_licenca_necessaria = ctk.CTkFrame(form, fg_color="#3b1f1f", corner_radius=8, border_width=1, border_color="#e74c3c")
+        self.frame_licenca_necessaria.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 8))
+        self.frame_licenca_necessaria.grid_columnconfigure(0, weight=1)
+        self.frame_licenca_necessaria.grid_remove()
+        ctk.CTkLabel(
+            self.frame_licenca_necessaria,
+            text="🔒 Licença necessária para usar o ACBr e a Central de Notas Fiscais.\n"
+                 "A modalidade Sem certificado digital continua disponível.",
+            font=("Arial", 11, "bold"),
+            text_color="#f5b7b1",
+            justify="left",
+            wraplength=800,
+        ).grid(row=0, column=0, padx=15, pady=12, sticky="w")
         linha += 1
+
+        # Frame explicativo para modalidade SEM CERTIFICADO
+        self.frame_explicacao_portais = ctk.CTkFrame(form, fg_color="#1e3a2e", corner_radius=8, border_width=1, border_color="#27ae60")
+        self.frame_explicacao_portais.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 8))
+        self.frame_explicacao_portais.grid_columnconfigure(0, weight=1)
+        self.frame_explicacao_portais.grid_remove()  # Inicialmente oculto
+
+        ctk.CTkLabel(
+            self.frame_explicacao_portais,
+            text=(
+                "Sem certificado: abre os portais oficiais — NFS-e Emissor Nacional e NFF Emissor Web.\n"
+                "⚠️ O Emissor Web da NFF (1ª versão) foi disponibilizado priormente para produtores rurais: "
+                "confirme no portal se o módulo do seu perfil (MEI/CNPJ) e da operação (venda/NF-e ou "
+                "serviço/NFS-e) está disponível; se não estiver, utilize o app oficial NFF ou o sistema "
+                "da prefeitura/SUV."
+            ),
+            font=("Arial", 10),
+            text_color="#a8e6cf",
+            justify="left",
+            wraplength=800,
+        ).grid(row=0, column=0, padx=15, pady=10, sticky="w")
+        linha += 1
+
+        # Frame para campos ACBr (certificado, CNPJ, IE, etc.) - será mostrado/ocultado conforme modalidade
+        self.frame_campos_acbr = ctk.CTkFrame(form, fg_color="transparent")
+        self.frame_campos_acbr.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 0))
+        self.frame_campos_acbr.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(self.frame_campos_acbr, text="⚙️ Configuração ACBr", anchor="w", text_color="#64b5f6", font=("Arial", 12, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 4)
+        )
+        ctk.CTkLabel(self.frame_campos_acbr, text="Tipo de documento (NF-e/NFS-e)", anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
+            row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
+        )
         self.var_modalidade_fiscal = ctk.StringVar(value="NF-e (Venda)")
         self.opt_modalidade_fiscal = ctk.CTkOptionMenu(
-            form,
+            self.frame_campos_acbr,
             values=["NF-e (Venda)", "NFS-e (Serviço)"],
             variable=self.var_modalidade_fiscal,
             height=34,
@@ -1156,15 +1622,13 @@ class FrmDadosOficina(ctk.CTkToplevel):
             button_hover_color="#174a71",
             dropdown_fg_color="#1f2a38",
         )
-        self.opt_modalidade_fiscal.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
-        linha += 1
+        self.opt_modalidade_fiscal.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
 
-        ctk.CTkLabel(form, text=t("ui_cnpj_emitente_nf_e"), anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
-            row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
+        ctk.CTkLabel(self.frame_campos_acbr, text=t("ui_cnpj_emitente_nf_e"), anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
+            row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
         )
-        linha += 1
         self.ent_fiscal_cnpj = ctk.CTkEntry(
-            form,
+            self.frame_campos_acbr,
             placeholder_text="00.000.000/0000-00",
             height=34,
             fg_color="#f8fafc",
@@ -1173,15 +1637,13 @@ class FrmDadosOficina(ctk.CTkToplevel):
             text_color="#0f1720",
             placeholder_text_color="#64748b",
         )
-        self.ent_fiscal_cnpj.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
-        linha += 1
+        self.ent_fiscal_cnpj.grid(row=4, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
 
-        ctk.CTkLabel(form, text=t("ui_ie_inscri_o_estadual"), anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
-            row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
+        ctk.CTkLabel(self.frame_campos_acbr, text=t("ui_ie_inscri_o_estadual"), anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
+            row=5, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
         )
-        linha += 1
         self.ent_fiscal_ie = ctk.CTkEntry(
-            form,
+            self.frame_campos_acbr,
             placeholder_text=t("ui_inscri_o_estadual"),
             height=34,
             fg_color="#f8fafc",
@@ -1190,15 +1652,13 @@ class FrmDadosOficina(ctk.CTkToplevel):
             text_color="#0f1720",
             placeholder_text_color="#64748b",
         )
-        self.ent_fiscal_ie.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
-        linha += 1
+        self.ent_fiscal_ie.grid(row=6, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
 
-        ctk.CTkLabel(form, text=t("ui_token_fiscal"), anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
-            row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
+        ctk.CTkLabel(self.frame_campos_acbr, text=t("ui_token_fiscal"), anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
+            row=7, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
         )
-        linha += 1
         self.ent_fiscal_token = ctk.CTkEntry(
-            form,
+            self.frame_campos_acbr,
             placeholder_text=t("ui_token_csc_do_emissor"),
             height=34,
             fg_color="#f8fafc",
@@ -1207,15 +1667,13 @@ class FrmDadosOficina(ctk.CTkToplevel):
             text_color="#0f1720",
             placeholder_text_color="#64748b",
         )
-        self.ent_fiscal_token.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
-        linha += 1
+        self.ent_fiscal_token.grid(row=8, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
 
-        ctk.CTkLabel(form, text=t("ui_caminho_do_certificado_a1"), anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
-            row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
+        ctk.CTkLabel(self.frame_campos_acbr, text=t("ui_caminho_do_certificado_a1"), anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
+            row=9, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
         )
-        linha += 1
-        f_cert_a1 = ctk.CTkFrame(form, fg_color="transparent")
-        f_cert_a1.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
+        f_cert_a1 = ctk.CTkFrame(self.frame_campos_acbr, fg_color="transparent")
+        f_cert_a1.grid(row=10, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
         f_cert_a1.grid_columnconfigure(0, weight=1)
         self.ent_fiscal_cert_a1 = ctk.CTkEntry(
             f_cert_a1,
@@ -1235,6 +1693,108 @@ class FrmDadosOficina(ctk.CTkToplevel):
             fg_color="#2980b9",
             command=self.escolher_certificado_a1,
         ).grid(row=0, column=1, padx=(8, 0))
+        ctk.CTkButton(
+            f_cert_a1,
+            text="Validar",
+            width=82,
+            command=self.validar_certificado_a1_ui,
+        ).grid(row=0, column=2, padx=(8, 0))
+
+        ctk.CTkLabel(self.frame_campos_acbr, text="Senha do certificado A1 (protegida neste Windows)", anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
+            row=11, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
+        )
+        f_senha_fiscal = ctk.CTkFrame(self.frame_campos_acbr, fg_color="transparent")
+        f_senha_fiscal.grid(row=12, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
+        f_senha_fiscal.grid_columnconfigure(0, weight=1)
+        self.ent_fiscal_senha = ctk.CTkEntry(
+            f_senha_fiscal,
+            placeholder_text="Vazio mantém a senha protegida já salva",
+            show="*",
+            height=34,
+            fg_color="#f8fafc",
+            text_color="#0f1720",
+        )
+        self.ent_fiscal_senha.grid(row=0, column=0, sticky="ew")
+        ctk.CTkButton(
+            f_senha_fiscal,
+            text="Limpar senha salva",
+            width=130,
+            command=self.limpar_senha_certificado_a1,
+        ).grid(row=0, column=1, padx=(8, 0))
+
+        ctk.CTkLabel(self.frame_campos_acbr, text="Ambiente de emissão", anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
+            row=13, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
+        )
+        self.var_ambiente_fiscal = ctk.StringVar(value="Homologação")
+        self.opt_ambiente_fiscal = ctk.CTkOptionMenu(
+            self.frame_campos_acbr,
+            values=["Homologação", "Produção (bloqueada)"],
+            variable=self.var_ambiente_fiscal,
+            height=34,
+            fg_color="#1f6aa5",
+        )
+        self.opt_ambiente_fiscal.grid(row=14, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
+        self.var_transmissao_homologacao = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            self.frame_campos_acbr,
+            text="Permitir transmissão fiscal em homologação (sem produção)",
+            variable=self.var_transmissao_homologacao,
+            text_color="#fbbf24",
+        ).grid(row=15, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 8))
+
+        # frame_campos_acbr ocupa uma única linha do formulário (é um container)
+        linha += 1
+
+        # --- Multi-Estabelecimento Fiscal (somente Com certificado + licença válida) ---
+        self.frame_multi_estab = ctk.CTkFrame(form, fg_color="transparent")
+        self.frame_multi_estab.grid(row=linha, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
+        self.frame_multi_estab.grid_columnconfigure(0, weight=1)
+        _r = 0
+
+        ctk.CTkFrame(self.frame_multi_estab, height=2, fg_color="#2e4a6a").grid(row=_r, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        _r += 1
+        ctk.CTkLabel(self.frame_multi_estab, text="🏢 Multi-Estabelecimento Fiscal", anchor="w", text_color="orange", font=("Arial", 13, "bold")).grid(
+            row=_r, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 6)
+        )
+        _r += 1
+        ctk.CTkLabel(self.frame_multi_estab, text="Configure múltiplos estabelecimentos para emissão de NF-e/NFC-e/NFS-e.", anchor="w", text_color="#94a3b8", font=("Arial", 10)).grid(
+            row=_r, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 4)
+        )
+        _r += 1
+        f_multi_estab = ctk.CTkFrame(self.frame_multi_estab, fg_color="transparent")
+        f_multi_estab.grid(row=_r, column=0, columnspan=2, sticky="ew")
+        f_multi_estab.grid_columnconfigure(0, weight=1)
+        ctk.CTkButton(
+            f_multi_estab,
+            text="⚙️  Gerenciar Estabelecimentos Fiscais",
+            width=300,
+            height=36,
+            fg_color="#8b5cf6",
+            hover_color="#7c3aed",
+            font=("Arial", 11, "bold"),
+            command=self.abrir_gerenciador_estabelecimentos_fiscais
+        ).grid(row=0, column=0, sticky="w")
+        self.lbl_estab_ativos = ctk.CTkLabel(f_multi_estab, text="", anchor="w", text_color="#22c55e", font=("Arial", 10, "bold"))
+        self.lbl_estab_ativos.grid(row=0, column=1, sticky="e", padx=10)
+        _r += 1
+
+        for atributo, rotulo, chave, comando in (
+            ("ent_acbr_dll_dir", "Pasta da ACBrLibNFe", "acbr_path", self.escolher_pasta_acbr_lib),
+            ("ent_diretorio_fiscal", "Diretório local de XML e documentos fiscais", "acbr_storage_path", self.escolher_diretorio_fiscal),
+        ):
+            ctk.CTkLabel(self.frame_multi_estab, text=rotulo, anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
+                row=_r, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2)
+            )
+            _r += 1
+            campo = ctk.CTkFrame(self.frame_multi_estab, fg_color="transparent")
+            campo.grid(row=_r, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
+            campo.grid_columnconfigure(0, weight=1)
+            entrada = ctk.CTkEntry(campo, height=34, fg_color="#f8fafc", text_color="#0f1720")
+            entrada.grid(row=0, column=0, sticky="ew")
+            setattr(self, atributo, entrada)
+            ctk.CTkButton(campo, text="Escolher", width=90, command=comando).grid(row=0, column=1, padx=(8, 0))
+            _r += 1
+
         linha += 1
 
         ctk.CTkLabel(form, text=t("ui_configura_o_de_rede_da_oficina"), anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
@@ -1347,9 +1907,262 @@ class FrmDadosOficina(ctk.CTkToplevel):
 
         self._inicializar_status_fiscal_em_background()
 
+        # Estado inicial compacto (Sem certificado). O carregar() ajusta para a
+        # modalidade persisted no banco, preservando escolhas existentes.
+        self._aplicar_visibilidade_modalidade("portais")
+
         # Adia a carga de dados para garantir estabilidade da renderização
         self.after(250, self.carregar)
         self.protocol("WM_DELETE_WINDOW", self.destroy)
+
+    def _atualizar_titulo_frete_dados(self, licenca_comercial, verificando=False):
+        """Atualiza o título do bloco de frete conforme a licença."""
+        try:
+            titulo = t("dados_frete_titulo", default="Credenciais de frete (FRS Logística)")
+            if verificando:
+                titulo += "   •   verificando licença..."
+            elif not licenca_comercial:
+                titulo += "   •   Somente com licença ativa"
+            if getattr(self, "_lbl_titulo_frete", None) is not None:
+                self._lbl_titulo_frete.configure(text=titulo)
+        except Exception:
+            pass
+
+    def _marcar_status_frete_verificando(self):
+        labels = getattr(self, "_lbl_status_frete", None) or {}
+        botoes = getattr(self, "_btn_conectar_frete", None) or {}
+        for label in labels.values():
+            try:
+                label.configure(text="verificando...", text_color="#f1c40f")
+            except Exception:
+                pass
+        for botao in botoes.values():
+            try:
+                botao.configure(state="disabled")
+            except Exception:
+                pass
+
+    def _aplicar_status_frete(self, linhas, licenca_comercial):
+        """Aplica conexões por provedor já com a licença resolvida."""
+        labels = getattr(self, "_lbl_status_frete", None) or {}
+        botoes = getattr(self, "_btn_conectar_frete", None) or {}
+
+        por_provedor: dict = {}
+        for linha in linhas or []:
+            if not isinstance(linha, dict):
+                continue
+            provedor = str(linha.get("provider") or "").strip().lower()
+            if provedor:
+                por_provedor.setdefault(provedor, []).append(linha)
+
+        for provedor, label in labels.items():
+            conexoes = por_provedor.get(provedor, [])
+
+            # Apenas conexão ativa em Produção conta como "Conectado".
+            # Sandbox jamais produz "Conectado" nem "Reconectar".
+            producao_conectada = False
+            for linha in conexoes:
+                status = str(linha.get("status") or "").strip().lower()
+                if status != "ativo":
+                    continue
+                if str(linha.get("ambiente") or "").strip().lower() == "producao":
+                    producao_conectada = True
+
+            conectado = bool(licenca_comercial and producao_conectada)
+
+            try:
+                if licenca_comercial:
+                    texto = t(
+                        "dados_frete_status_sim"
+                        if conectado
+                        else "dados_frete_status_nao",
+                        default="Conectado" if conectado else "Não conectado",
+                    )
+                    cor = "#2ecc71" if conectado else "#f1c40f"
+                    label.configure(text=texto, text_color=cor)
+                else:
+                    label.configure(
+                        text=t(
+                            "dados_frete_status_bloqueado",
+                            default="Bloqueado: licença inativa",
+                        ),
+                        text_color="#e74c3c",
+                    )
+            except Exception:
+                pass
+
+            botao = botoes.get(provedor)
+            if botao is not None:
+                try:
+                    botao.configure(state="normal" if licenca_comercial else "disabled")
+                    chave = (
+                        "log_con_btn_reconectar" if conectado else "log_con_btn_conectar"
+                    )
+                    _nome_provedor = {
+                        "superfrete": "SuperFrete",
+                        "melhor_envio": "Melhor Envio",
+                    }.get(provedor, provedor)
+                    botao.configure(
+                        text=t(chave, default="Conectar {provedor}").format(
+                            provedor=_nome_provedor
+                        )
+                    )
+                    if not botao.winfo_ismapped():
+                        botao.grid(row=0, column=2, sticky="e", padx=(8, 12), pady=8)
+                except Exception:
+                    pass
+
+    def _atualizar_status_frete_dados(self):
+        """Status simples Conectado/Não conectado por provedor (via Central).
+
+        A consulta OAuth e a validação de licença ocorrem em thread de
+        background; a UI só é atualizada pela thread principal via ``after``.
+        Enquanto isso, o bloco aparece como "verificando..." e os botões
+        ficam desabilitados.
+        """
+        if getattr(self, "_status_frete_em_execucao", False):
+            return
+        self._status_frete_em_execucao = True
+        self._licenca_comercial = None
+        self._atualizar_titulo_frete_dados(None, verificando=True)
+        self._marcar_status_frete_verificando()
+
+        def _worker():
+            linhas = []
+            try:
+                from core.central.client import CentralClient
+
+                linhas = CentralClient.from_environment().oauth_conexoes() or []
+            except Exception:
+                linhas = []
+
+            try:
+                from core.logistica.acesso import logistica_liberada
+
+                licenca_comercial = bool(logistica_liberada())
+            except Exception:
+                licenca_comercial = False
+
+            def _aplicar():
+                self._status_frete_em_execucao = False
+                if not self.winfo_exists():
+                    return
+                self._licenca_comercial = licenca_comercial
+                self._atualizar_titulo_frete_dados(licenca_comercial)
+                self._aplicar_status_frete(linhas, licenca_comercial)
+
+            try:
+                self.after(0, _aplicar)
+            except Exception:
+                self._status_frete_em_execucao = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_foco_dados_oficina(self, _event=None):
+        """Atualiza o status OAuth ao recuperar o foco da janela (voltar do navegador).
+
+        Evita consultas repetidas com um mínimo de 3s entre atualizações.
+        Não inicia novas autorizações.
+        """
+        if not getattr(self, "_lbl_status_frete", None):
+            return
+        agora = time.time()
+        if agora - getattr(self, "_status_frete_ultima_atualizacao", 0.0) < 3.0:
+            return
+        self._status_frete_ultima_atualizacao = agora
+        try:
+            self._atualizar_status_frete_dados()
+        except Exception:
+            pass
+
+    def _iniciar_polling_status_frete(self):
+        """Verifica o status OAuth periodicamente até a conexão ser detectada.
+
+        Roda em background via ``after`` (não bloqueia a interface), a cada
+        15s por até 5 minutos (~20 consultas). Para quando a janela é
+        destruída. Não inicia novas autorizações.
+        """
+        if getattr(self, "_status_frete_polling_ativo", False):
+            return
+        self._status_frete_polling_ativo = True
+        self._status_frete_polling_vezes = 0
+        # Primeira verificação depois de 15s; não bloqueia o clique.
+        try:
+            self.after(15000, self._polling_status_frete)
+        except Exception:
+            self._status_frete_polling_ativo = False
+
+    def _polling_status_frete(self):
+        if not self.winfo_exists():
+            self._status_frete_polling_ativo = False
+            return
+        self._status_frete_polling_vezes = getattr(self, "_status_frete_polling_vezes", 0) + 1
+        try:
+            self._atualizar_status_frete_dados()
+        except Exception:
+            pass
+        if not self._status_frete_polling_ativo:
+            return
+        # Até 5 minutos de verificação a cada 15s (~20 consultas)
+        if self._status_frete_polling_vezes >= 20:
+            self._status_frete_polling_ativo = False
+            return
+        try:
+            self.after(15000, self._polling_status_frete)
+        except Exception:
+            self._status_frete_polling_ativo = False
+
+    def _conectar_frete_dados(self, provedor):
+        """Inicia o OAuth 2.0 do provedor via Central (sem tokens na tela)."""
+        from core.logistica.acesso import exigir_licenca_logistica
+
+        try:
+            exigir_licenca_logistica()
+        except Exception as exc:
+            messagebox.showwarning(
+                t("log_ui_tit_atencao", default="Atenção"),
+                "A licença de logística não está ativa para esta instalação.",
+                parent=self,
+            )
+            return
+        import webbrowser
+
+        from core.central.client import CentralClient
+
+        nome = {"superfrete": "SuperFrete", "melhor_envio": "Melhor Envio"}.get(
+            provedor, provedor
+        )
+        try:
+            resultado = CentralClient.from_environment().oauth_autorizar(provedor)
+            webbrowser.open(str(resultado.get("authorization_url") or ""))
+        except Exception as exc:
+            logger.exception(
+                "FRS Logística: falha ao iniciar OAuth de %s: %s", provedor, exc
+            )
+            messagebox.showwarning(
+                t("log_ui_tit_atencao", default="Atenção"),
+                t(
+                    "dados_frete_erro_conectar",
+                    default="Não foi possível conectar agora. Tente novamente mais tarde. ({erro})",
+                ).format(erro=str(exc)[:200]),
+                parent=self,
+            )
+            return
+        messagebox.showinfo(
+            "FRS Logística",
+            t(
+                "log_con_msg_conectar_aberto",
+                default="Página de conexão de {provedor} aberta no navegador.",
+            ).format(provedor=nome),
+            parent=self,
+        )
+        # Atualiza o status automaticamente após a autorização no provedor.
+        # A verificação periódica (até 5 min) e o retorno de foco da janela
+        # detectam a conclusão do OAuth sem exigir fechar/reabrir a tela.
+        try:
+            self._iniciar_polling_status_frete()
+        except Exception:
+            pass
 
     def _inicializar_status_fiscal_em_background(self):
         def _worker_fiscal():
@@ -1378,11 +2191,16 @@ class FrmDadosOficina(ctk.CTkToplevel):
         if func is None:
             return super().after(ms)
 
+        holder = {"id": None}
+
         def executar():
-            self._timers_dados.discard(identificador)
+            identificador = holder["id"]
+            if identificador is not None:
+                self._timers_dados.discard(identificador)
             func(*args)
 
         identificador = super().after(ms, executar)
+        holder["id"] = identificador
         self._timers_dados.add(identificador)
         return identificador
 
@@ -1459,7 +2277,7 @@ class FrmDadosOficina(ctk.CTkToplevel):
                 with get_db_connection() as conn:
                     cursor = conn.cursor()
                     cursor.execute(
-                        "SELECT nome_oficina, endereco_oficina, telefone_oficina, chave_pix, logo_path, logo_patrocinador_path, cnpj_oficina FROM dados_oficina WHERE id = 1"
+                        "SELECT nome_oficina, endereco_oficina, telefone_oficina, chave_pix, logo_path, logo_patrocinador_path, cnpj_oficina, modalidade_emissao FROM dados_oficina WHERE id = 1"
                     )
                     row = cursor.fetchone()
                 
@@ -1487,6 +2305,10 @@ class FrmDadosOficina(ctk.CTkToplevel):
                     self.ent_logo_dir.delete(0, 'end'); self.ent_logo_dir.insert(0, str(row[5] or ""))
                     if len(row) > 6:
                         self.ent_cnpj.delete(0, 'end'); self.ent_cnpj.insert(0, str(row[6] or ""))
+                    if len(row) > 7:
+                        modalidade_emissao = str(row[7] or "portais").strip().lower()
+                        self.var_modalidade_emissao.set(modalidade_emissao)
+                        self._aplicar_visibilidade_modalidade(modalidade_emissao)
 
                 params_fiscal = cfg_fiscal.parametros_gerais if isinstance(cfg_fiscal.parametros_gerais, dict) else {}
                 modalidade_fiscal = str(params_fiscal.get("modalidade_fiscal") or "nfe").strip().lower()
@@ -1494,11 +2316,22 @@ class FrmDadosOficina(ctk.CTkToplevel):
                 ie_fiscal = str(params_fiscal.get("emitente_ie") or "").strip()
                 token_fiscal = str(params_fiscal.get("acbr_token") or "").strip()
                 cert_a1 = str(params_fiscal.get("acbr_certificado_a1_path") or params_fiscal.get("certificado_a1_path") or "").strip()
+                ambiente_fiscal = str(cfg_fiscal.ambiente or "homologacao").strip().lower()
                 self.var_modalidade_fiscal.set("NFS-e (Serviço)" if modalidade_fiscal == "nfse" else "NF-e (Venda)")
                 self.ent_fiscal_cnpj.delete(0, 'end'); self.ent_fiscal_cnpj.insert(0, cnpj_fiscal)
                 self.ent_fiscal_ie.delete(0, 'end'); self.ent_fiscal_ie.insert(0, ie_fiscal)
                 self.ent_fiscal_token.delete(0, 'end'); self.ent_fiscal_token.insert(0, token_fiscal)
                 self.ent_fiscal_cert_a1.delete(0, 'end'); self.ent_fiscal_cert_a1.insert(0, cert_a1)
+                self.var_ambiente_fiscal.set("Produção (bloqueada)" if ambiente_fiscal in {"producao", "produção"} else "Homologação")
+                self.var_transmissao_homologacao.set(bool(params_fiscal.get("acbr_transmissao_homologacao_autorizada", False)))
+                self.ent_fiscal_senha.delete(0, "end")
+                self._senha_certificado_salva = bool(params_fiscal.get("acbr_certificado_senha_dpapi"))
+                self._limpar_senha_certificado = False
+                self.ent_acbr_dll_dir.delete(0, "end"); self.ent_acbr_dll_dir.insert(0, str(params_fiscal.get("acbr_path") or ""))
+                self.ent_diretorio_fiscal.delete(0, "end"); self.ent_diretorio_fiscal.insert(0, str(params_fiscal.get("acbr_storage_path") or ""))
+
+                # Atualizar label de estabelecimentos
+                self._atualizar_label_estabelecimentos()
 
                 if email_atual:
                     self.ent_email.delete(0, 'end'); self.ent_email.insert(0, str(email_atual))
@@ -1535,6 +2368,112 @@ class FrmDadosOficina(ctk.CTkToplevel):
         except Exception as lic_err:
             logger.warning("Erro ao configurar labels de licença: %s", lic_err)
 
+    def _verificar_licenca_valida_para_acbr(self) -> tuple[bool, str]:
+        """Verifica se a licença atual permite usar ACBr e Central de Notas.
+
+        Reutiliza a regra única de elegibilidade da Central Logística
+        (``core.logistica.acesso.licenca_fiscal_permitida``), sem criar
+        regra paralela. A auditoria visual NÃO simula licença válida.
+        """
+        try:
+            if licenca_fiscal_permitida():
+                return True, ""
+            return False, MENSAGEM_LICENCA_FISCAL_INATIVA
+        except Exception as e:
+            logger.exception("Erro ao verificar licença para ACBr: %s", e)
+            return False, f"Erro ao verificar licença: {e}"
+
+    def _selecionar_modalidade_emissao(self, modalidade: str):
+        """Callback quando o usuário seleciona uma modalidade de emissão."""
+        modalidade = str(modalidade or "").strip().lower()
+        if modalidade not in ("acbr", "portais"):
+            return
+        
+        # Se selecionando ACBr, verificar licença
+        if modalidade == "acbr":
+            pode_usar, msg = self._verificar_licenca_valida_para_acbr()
+            if not pode_usar:
+                messagebox.showwarning("Licença Necessária", msg, parent=self)
+                return
+        
+        # Aplicar a mudança
+        self.var_modalidade_emissao.set(modalidade)
+        self._aplicar_visibilidade_modalidade(modalidade)
+        
+        # Salvar automaticamente no banco
+        self._salvar_modalidade_emissao(modalidade)
+
+    def _aplicar_visibilidade_modalidade(self, modalidade: str):
+        """Mostra/oculta controles conforme modalidade e licença válida.
+
+        - Com certificado + licença válida: campos ACBr e múltiplos
+          estabelecimentos visíveis; explicação de portais oculta.
+        - Sem certificado: campos ACBr e múltiplos estabelecimentos ocultos;
+          explicação de portais visível.
+        - Com certificado sem licença: controles ACBr/estabelecimentos ocultos
+          e aviso de licença (nenhum dado é apagado).
+        - Auditoria visual: permite exibição dos campos para teste visual,
+          mas NÃO autoriza operações fiscais reais.
+        """
+        modalidade = str(modalidade or "").strip().lower()
+        licenca_valida = self._verificar_licenca_valida_para_acbr()[0]
+        pode_exibir_visual = False
+        try:
+            pode_exibir_visual = pode_exibir_interface_fiscal_visual()
+        except Exception:
+            pass
+
+        # Autorização real para usar ACBr (operações fiscais)
+        pode_usar_acbr = modalidade == "acbr" and licenca_valida
+        # Exibição visual em auditoria (sem autorização real)
+        pode_exibir_acbr = modalidade == "acbr" and (licenca_valida or pode_exibir_visual)
+
+        if pode_exibir_acbr:
+            if hasattr(self, "frame_campos_acbr"):
+                self.frame_campos_acbr.grid()
+            if hasattr(self, "frame_multi_estab"):
+                self.frame_multi_estab.grid()
+            if hasattr(self, "frame_licenca_necessaria"):
+                self.frame_licenca_necessaria.grid_remove()
+            if hasattr(self, "frame_explicacao_portais"):
+                self.frame_explicacao_portais.grid_remove()
+            if hasattr(self, "btn_modalidade_acbr"):
+                self.btn_modalidade_acbr.configure(fg_color="#1a5a8b", border_width=2, border_color="#3b82f6")
+            if hasattr(self, "btn_modalidade_portais"):
+                self.btn_modalidade_portais.configure(fg_color="#27ae60", border_width=0)
+        else:
+            if hasattr(self, "frame_campos_acbr"):
+                self.frame_campos_acbr.grid_remove()
+            if hasattr(self, "frame_multi_estab"):
+                self.frame_multi_estab.grid_remove()
+            if modalidade == "acbr":
+                if hasattr(self, "frame_licenca_necessaria"):
+                    self.frame_licenca_necessaria.grid()
+                if hasattr(self, "frame_explicacao_portais"):
+                    self.frame_explicacao_portais.grid_remove()
+            else:
+                if hasattr(self, "frame_licenca_necessaria"):
+                    self.frame_licenca_necessaria.grid_remove()
+                if hasattr(self, "frame_explicacao_portais"):
+                    self.frame_explicacao_portais.grid()
+            if hasattr(self, "btn_modalidade_acbr"):
+                self.btn_modalidade_acbr.configure(fg_color="#1f6aa5", border_width=0)
+            if hasattr(self, "btn_modalidade_portais"):
+                self.btn_modalidade_portais.configure(fg_color="#1f8d4d", border_width=2, border_color="#2ecc71")
+
+    def _salvar_modalidade_emissao(self, modalidade: str):
+        """Salva a modalidade de emissão no banco de dados."""
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "UPDATE dados_oficina SET modalidade_emissao = ? WHERE id = 1",
+                    (modalidade,)
+                )
+                conn.commit()
+        except Exception as e:
+            logger.warning("Erro ao salvar modalidade de emissão: %s", e)
+
     def abrir_tela_ativacao_licenca(self):
         dialog = ctk.CTkToplevel(self)
         dialog.title("Ativar Licença")
@@ -1570,47 +2509,80 @@ class FrmDadosOficina(ctk.CTkToplevel):
             btn_copiar.configure(text=t("ui_copiado"))
             dialog.after(1500, lambda: btn_copiar.configure(text=t("ui_copiar_chave")))
 
-            enviar = messagebox.askyesno(
+            enviar = messagebox.askquestion(
                 "Chave de instalação copiada",
-                "Chave de instalação copiada. Deseja enviar para a FRS Solutions pelo WhatsApp?",
+                "Chave de instalação copiada.\n\n"
+                "Deseja enviar a chave para a FRS Solutions por:\n"
+                "  Sim  = WhatsApp (+55 11 2303-0407)\n"
+                "  Não  = E-mail (frs.suporte.oficina@gmail.com)\n"
+                "  Cancelar = apenas copiar para a área de transferência",
+                icon="question",
                 parent=dialog,
             )
-            if not enviar:
-                return
-
-            numero = _obter_numero_whatsapp_admin_local()
-            if not numero:
-                messagebox.showwarning(
-                    "WhatsApp",
-                    "Número do administrador não configurado em config.cfg (app.whatsapp_admin). "
-                    "A chave permanece copiada na área de transferência.",
-                    parent=dialog,
-                )
+            if enviar == "cancel":
                 return
 
             texto = (
                 "Olá, FRS Solutions! Preciso ativar minha FRS Oficina de Pesca. "
                 f"Segue minha chave de instalação: {chave_inst}"
             )
-            link = f"https://wa.me/{numero}?text={quote_plus(texto)}"
+
+            if enviar == "yes":
+                numero = _obter_numero_whatsapp_admin_local()
+                if not numero:
+                    messagebox.showwarning(
+                        "WhatsApp",
+                        "Número do administrador não configurado em config.cfg (app.whatsapp_admin). "
+                        "A chave permanece copiada na área de transferência.",
+                        parent=dialog,
+                    )
+                    return
+                link = f"https://wa.me/{numero}?text={quote_plus(texto)}"
+
+                try:
+                    abriu = bool(webbrowser.open(link, new=2))
+                    if abriu:
+                        return
+                except Exception as e:
+                    logger.info("Falha ao abrir WhatsApp com webbrowser: %s", e)
+
+                try:
+                    if hasattr(os, "startfile"):
+                        os.startfile(link)  # type: ignore[attr-defined]
+                        return
+                except Exception as e:
+                    logger.info("Falha ao abrir WhatsApp com os.startfile: %s", e)
+
+                messagebox.showwarning(
+                    "WhatsApp",
+                    "Não foi possível abrir o WhatsApp automaticamente. "
+                    "A chave permanece copiada na área de transferência.",
+                    parent=dialog,
+                )
+                return
+
+            # Enviar por e-mail
+            assunto = quote_plus("Ativação de licença - FRS Oficina de Pesca")
+            corpo = quote_plus(texto)
+            link_mailto = f"mailto:frs.suporte.oficina@gmail.com?subject={assunto}&body={corpo}"
 
             try:
-                abriu = bool(webbrowser.open(link, new=2))
+                abriu = bool(webbrowser.open(link_mailto, new=2))
                 if abriu:
                     return
             except Exception as e:
-                logger.info("Falha ao abrir WhatsApp com webbrowser: %s", e)
+                logger.info("Falha ao abrir e-mail com webbrowser: %s", e)
 
             try:
                 if hasattr(os, "startfile"):
-                    os.startfile(link)  # type: ignore[attr-defined]
+                    os.startfile(link_mailto)  # type: ignore[attr-defined]
                     return
             except Exception as e:
-                logger.info("Falha ao abrir WhatsApp com os.startfile: %s", e)
+                logger.info("Falha ao abrir e-mail com os.startfile: %s", e)
 
             messagebox.showwarning(
-                "WhatsApp",
-                "Não foi possível abrir o WhatsApp automaticamente. "
+                "E-mail",
+                "Não foi possível abrir o cliente de e-mail automaticamente. "
                 "A chave permanece copiada na área de transferência.",
                 parent=dialog,
             )
@@ -1640,7 +2612,31 @@ class FrmDadosOficina(ctk.CTkToplevel):
             ok, msg = ativar_licenca(chave)
             if ok:
                 self._configurar_labels_info()
-                messagebox.showinfo("Ativação", "Licença ativada com sucesso.", parent=dialog)
+                # Obter detalhes da licença para exibição explícita
+                try:
+                    from config import obter_tipo_licenca, obter_validade_licenca, obter_cliente_licenca
+                    tipo = str(obter_tipo_licenca() or "INATIVA").strip().upper()
+                    cliente = str(obter_cliente_licenca() or "").strip()
+                    validade = str(obter_validade_licenca() or "").strip()
+                    tipo_txt = {
+                        "PERMANENTE": "Permanente",
+                        "TRIAL": "Trial",
+                        "MENSAL": "Mensal",
+                        "ATIVA": "Mensal",
+                        "TOKEN": "Mensal",
+                    }.get(tipo, "Inativa")
+                    msg_detalhe = (
+                        f"Licença ativada com sucesso!\n\n"
+                        f"Tipo: {tipo_txt}\n"
+                        f"Status: Ativa\n"
+                    )
+                    if cliente:
+                        msg_detalhe += f"Cliente: {cliente}\n"
+                    if validade:
+                        msg_detalhe += f"Validade: {validade}\n"
+                    messagebox.showinfo("Ativação", msg_detalhe, parent=dialog)
+                except Exception:
+                    messagebox.showinfo("Ativação", "Licença ativada com sucesso.", parent=dialog)
                 dialog.destroy()
                 return
 
@@ -1697,7 +2693,45 @@ class FrmDadosOficina(ctk.CTkToplevel):
             self.ent_fiscal_cert_a1.delete(0, "end")
             self.ent_fiscal_cert_a1.insert(0, caminho)
 
+    def escolher_pasta_acbr_lib(self):
+        caminho = filedialog.askdirectory(parent=self, title="Selecionar pasta da ACBrLibNFe")
+        if caminho:
+            self.ent_acbr_dll_dir.delete(0, "end"); self.ent_acbr_dll_dir.insert(0, caminho)
+
+    def escolher_diretorio_fiscal(self):
+        caminho = filedialog.askdirectory(parent=self, title="Selecionar diretório fiscal")
+        if caminho:
+            self.ent_diretorio_fiscal.delete(0, "end"); self.ent_diretorio_fiscal.insert(0, caminho)
+
+    def limpar_senha_certificado_a1(self):
+        self._limpar_senha_certificado = True
+        self.ent_fiscal_senha.delete(0, "end")
+
+    def validar_certificado_a1_ui(self):
+        caminho = self.ent_fiscal_cert_a1.get().strip()
+        senha = self.ent_fiscal_senha.get()
+        if not senha:
+            cfg = carregar_configuracao_fiscal()
+            protegido = (cfg.parametros_gerais or {}).get("acbr_certificado_senha_dpapi", "")
+            if protegido:
+                from core.fiscal.seguranca import revelar_senha_certificado
+
+                senha = revelar_senha_certificado(protegido)
+        resultado = validar_certificado_a1(caminho, senha, self.ent_fiscal_cnpj.get().strip())
+        if resultado.get("ok"):
+            messagebox.showinfo("Certificado A1", "Certificado legÃ­vel e dentro da validade.", parent=self)
+        else:
+            messagebox.showwarning("Certificado A1", resultado.get("mensagem") or resultado.get("motivo"), parent=self)
+        return resultado
+
     def abrir_configuracao_instalacao_acbr(self):
+        """Abre o instalador/configuração do ACBr, exigindo licença fiscal válida."""
+        try:
+            exigir_licenca_fiscal()
+        except LicencaFiscalInativa as exc:
+            messagebox.showwarning("RECURSO BLOQUEADO", str(exc), parent=self)
+            return
+
         base_dir = os.path.dirname(os.path.abspath(__file__))
         candidatos_setup = [
             os.path.join(base_dir, "instala", "ACBrMonitorPLUS-DEMO-1.4.0.467-x86-I.exe"),
@@ -1734,6 +2768,556 @@ class FrmDadosOficina(ctk.CTkToplevel):
             "Não foi localizado instalador ou pasta de configuração do ACBr nesta instalação.",
             parent=self,
         )
+
+    def _atualizar_label_estabelecimentos(self):
+        """Atualiza o label com a contagem de estabelecimentos ativos."""
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT COUNT(*) FROM estabelecimentos_fiscais WHERE ativo = 1")
+                count = cursor.fetchone()[0]
+                cursor.execute("SELECT COUNT(*) FROM estabelecimentos_fiscais")
+                total = cursor.fetchone()[0]
+            if hasattr(self, "lbl_estab_ativos") and self.lbl_estab_ativos.winfo_exists():
+                self.lbl_estab_ativos.configure(text=f"{count} ativo(s) de {total}")
+        except Exception:
+            if hasattr(self, "lbl_estab_ativos") and self.lbl_estab_ativos.winfo_exists():
+                self.lbl_estab_ativos.configure(text="Erro ao contar")
+
+    def abrir_gerenciador_estabelecimentos_fiscais(self):
+        """Abre janela para gerenciar múltiplos estabelecimentos fiscais."""
+        try:
+            exigir_licenca_fiscal()
+        except LicencaFiscalInativa as exc:
+            messagebox.showwarning("RECURSO BLOQUEADO", str(exc), parent=self)
+            return
+
+        win = ctk.CTkToplevel(self)
+        win.title("Gerenciador de Estabelecimentos Fiscais")
+        win.geometry("900x600")
+        win.transient(self)
+        win.grab_set()
+        win.focus_force()
+
+        # Layout
+        win.grid_columnconfigure(0, weight=1)
+        win.grid_rowconfigure(1, weight=1)
+
+        # Toolbar
+        toolbar = ctk.CTkFrame(win, fg_color="#1e293b", height=50)
+        toolbar.grid(row=0, column=0, sticky="ew")
+        toolbar.grid_propagate(False)
+
+        ctk.CTkLabel(
+            toolbar,
+            text="🏢 Estabelecimentos Fiscais",
+            font=("Arial", 16, "bold"),
+            text_color="orange"
+        ).pack(side="left", padx=20, pady=10)
+
+        ctk.CTkButton(
+            toolbar,
+            text="➕ Novo",
+            command=lambda: self._abrir_form_estabelecimento(win),
+            fg_color="#22c55e",
+            hover_color="#16a34a",
+            width=100
+        ).pack(side="right", padx=20, pady=10)
+
+        # Treeview
+        style = ttk.Style()
+        style.theme_use("default")
+        style.configure("Estab.Treeview",
+            background="#1e293b",
+            foreground="#e2e8f0",
+            fieldbackground="#1e293b",
+            borderwidth=0,
+            rowheight=28,
+            font=("Segoe UI", 9))
+        style.configure("Estab.Treeview.Heading",
+            background="#0f172a",
+            foreground="#94a3b8",
+            font=("Segoe UI", 9, "bold"),
+            borderwidth=1)
+        style.map("Estab.Treeview",
+            background=[("selected", "#8b5cf6")],
+            foreground=[("selected", "white")])
+
+        cols = ("codigo", "nome_fantasia", "razao_social", "cnpj", "cidade", "uf", "ativo", "padrao")
+        tree = ttk.Treeview(win, columns=cols, show="headings", style="Estab.Treeview")
+        tree.heading("codigo", text="Código")
+        tree.heading("nome_fantasia", text="Nome Fantasia")
+        tree.heading("razao_social", text="Razão Social")
+        tree.heading("cnpj", text="CNPJ")
+        tree.heading("cidade", text="Cidade")
+        tree.heading("uf", text="UF")
+        tree.heading("ativo", text="Ativo")
+        tree.heading("padrao", text="Padrão")
+        tree.column("codigo", width=60, anchor="center")
+        tree.column("nome_fantasia", width=180)
+        tree.column("razao_social", width=200)
+        tree.column("cnpj", width=140, anchor="center")
+        tree.column("cidade", width=120)
+        tree.column("uf", width=50, anchor="center")
+        tree.column("ativo", width=60, anchor="center")
+        tree.column("padrao", width=60, anchor="center")
+
+        vsb = ttk.Scrollbar(win, orient="vertical", command=tree.yview)
+        hsb = ttk.Scrollbar(win, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+
+        tree.grid(row=1, column=0, sticky="nsew", padx=10, pady=10)
+        vsb.grid(row=1, column=1, sticky="ns", pady=10)
+        hsb.grid(row=2, column=0, sticky="ew", padx=10)
+
+        win.grid_columnconfigure(0, weight=1)
+        win.grid_rowconfigure(1, weight=1)
+
+        # Tags
+        tree.tag_configure("ativo", foreground="#22c55e")
+        tree.tag_configure("inativo", foreground="#ef4444")
+        tree.tag_configure("padrao", foreground="#f59e0b")
+
+        def carregar_estabelecimentos():
+            for item in tree.get_children():
+                tree.delete(item)
+            try:
+                with get_db_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        """SELECT id, codigo, razao_social, nome_fantasia, cnpj, 
+                                  endereco_cidade, endereco_uf, ativo, 
+                                  (CASE WHEN id = 1 THEN 1 ELSE 0 END) as padrao
+                           FROM estabelecimentos_fiscais
+                           ORDER BY codigo"""
+                    )
+                    for row in cursor.fetchall():
+                        estab_id, codigo, razao, fantasia, cnpj, cidade, uf, ativo, padrao = row
+                        tags = ("ativo",) if ativo else ("inativo",)
+                        if padrao:
+                            tags = ("padrao",)
+                        tree.insert("", "end", iid=str(estab_id), values=(
+                            codigo, fantasia or razao, razao, cnpj, cidade, uf,
+                            "Sim" if ativo else "Não", "★" if padrao else ""
+                        ), tags=tags)
+            except Exception as e:
+                messagebox.showerror("Erro", f"Falha ao carregar estabelecimentos:\n{e}", parent=win)
+
+        def on_double_click(event):
+            item = tree.selection()
+            if item:
+                self._abrir_form_estabelecimento(win, int(item[0]))
+
+        tree.bind("<Double-1>", on_double_click)
+
+        # Context menu
+        menu_ctx = tk.Menu(win, tearoff=0)
+        menu_ctx.add_command(label="✏️ Editar", command=lambda: on_double_click(None))
+        menu_ctx.add_command(label="🗑️ Excluir", command=lambda: self._excluir_estabelecimento(tree, win))
+        menu_ctx.add_separator()
+        menu_ctx.add_command(label="⭐ Definir como Padrão", command=lambda: self._definir_padrao_estabelecimento(tree, win))
+
+        def show_context(event):
+            item = tree.identify_row(event.y)
+            if item:
+                tree.selection_set(item)
+                menu_ctx.tk_popup(event.x_root, event.y_root)
+
+        tree.bind("<Button-3>", show_context)
+
+        # Bottom buttons
+        btn_frame = ctk.CTkFrame(win, fg_color="transparent")
+        btn_frame.grid(row=3, column=0, sticky="ew", padx=10, pady=10)
+        ctk.CTkButton(
+            btn_frame,
+            text="Fechar",
+            command=win.destroy,
+            fg_color="#6b7280",
+            hover_color="#4b5563"
+        ).pack(side="right")
+
+        carregar_estabelecimentos()
+        self._atualizar_label_estabelecimentos()
+
+        # Store reference for refresh
+        win._carregar_estabelecimentos = carregar_estabelecimentos
+
+    def _abrir_form_estabelecimento(self, parent_win, estab_id=None):
+        """Abre formulário para criar/editar estabelecimento fiscal."""
+        is_edit = estab_id is not None
+        
+        win = ctk.CTkToplevel(parent_win)
+        win.title(f"{'Editar' if is_edit else 'Novo'} Estabelecimento Fiscal")
+        win.geometry("700x750")
+        win.transient(parent_win)
+        win.grab_set()
+        win.focus_force()
+
+        # Carregar dados se edição
+        dados = {}
+        if is_edit:
+            try:
+                with get_db_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT * FROM estabelecimentos_fiscais WHERE id = ?", (estab_id,))
+                    row = cursor.fetchone()
+                    if row:
+                        cols = [d[0] for d in cursor.description]
+                        dados = dict(zip(cols, row))
+            except Exception as e:
+                messagebox.showerror("Erro", f"Falha ao carregar estabelecimento:\n{e}", parent=win)
+                win.destroy()
+                return
+
+        # Scrollable form
+        form_frame = ctk.CTkScrollableFrame(win, fg_color="#1e293b")
+        form_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        form_frame.grid_columnconfigure(1, weight=1)
+
+        row = 0
+        def add_label(text):
+            nonlocal row
+            ctk.CTkLabel(form_frame, text=text, anchor="w", text_color="#aab4be", font=("Arial", 11)).grid(
+                row=row, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 2)
+            )
+            row += 1
+
+        def add_entry(attr, placeholder="", default="", width=None):
+            nonlocal row
+            ent = ctk.CTkEntry(
+                form_frame,
+                placeholder_text=placeholder,
+                height=34,
+                fg_color="#f8fafc",
+                border_width=2,
+                border_color="#1d4ed8",
+                text_color="#0f1720",
+                placeholder_text_color="#64748b",
+            )
+            ent.grid(row=row, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
+            ent.insert(0, default)
+            setattr(win, attr, ent)
+            row += 1
+            return ent
+
+        def add_combo(attr, values, default=""):
+            nonlocal row
+            combo = ctk.CTkComboBox(form_frame, values=values, height=34, fg_color="#1f2a38")
+            combo.grid(row=row, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
+            combo.set(default)
+            setattr(win, attr, combo)
+            row += 1
+            return combo
+
+        def add_check(attr, text, default=False):
+            nonlocal row
+            var = tk.BooleanVar(value=default)
+            chk = ctk.CTkCheckBox(form_frame, text=text, variable=var, text_color="#e2e8f0")
+            chk.grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 6))
+            setattr(win, attr, var)
+            row += 1
+            return var
+
+        # Identificação
+        add_label("📋 Identificação")
+        add_entry("ent_codigo", "Código interno", dados.get("codigo", ""))
+        add_entry("ent_razao_social", "Razão Social", dados.get("razao_social", ""))
+        add_entry("ent_nome_fantasia", "Nome Fantasia", dados.get("nome_fantasia", ""))
+        add_entry("ent_cnpj", "00.000.000/0000-00", dados.get("cnpj", ""))
+        add_entry("ent_ie", "Inscrição Estadual", dados.get("ie", ""))
+        add_entry("ent_im", "Inscrição Municipal", dados.get("im", ""))
+        add_entry("ent_cnae", "CNAE", dados.get("cnae", ""))
+        add_combo("ent_crt", ["1 - Simples Nacional", "2 - Simples Excesso", "3 - Regime Normal"], 
+                  {1: "1 - Simples Nacional", 2: "2 - Simples Excesso", 3: "3 - Regime Normal"}.get(dados.get("crt", 1), "1 - Simples Nacional"))
+        add_entry("ent_regime_tributario", "Regime Tributário", dados.get("regime_tributario", ""))
+
+        # Endereço
+        add_label("📍 Endereço")
+        add_entry("ent_logradouro", "Logradouro", dados.get("endereco_logradouro", ""))
+        add_entry("ent_numero", "Número", dados.get("endereco_numero", ""))
+        add_entry("ent_complemento", "Complemento", dados.get("endereco_complemento", ""))
+        add_entry("ent_bairro", "Bairro", dados.get("endereco_bairro", ""))
+        add_entry("ent_cep", "00000-000", dados.get("endereco_cep", ""))
+        add_entry("ent_cidade", "Cidade", dados.get("endereco_cidade", ""))
+        add_combo("ent_uf", ["AC","AL","AP","AM","BA","CE","DF","ES","GO","MA","MT","MS","MG","PA","PB","PR","PE","PI","RJ","RN","RS","RO","RR","SC","SP","SE","TO"], dados.get("endereco_uf", ""))
+        add_entry("ent_cmun", "Código IBGE Município", dados.get("endereco_cmun", ""))
+        add_entry("ent_telefone", "(00) 00000-0000", dados.get("telefone", ""))
+        add_entry("ent_email", "email@dominio.com", dados.get("email", ""))
+
+        # Certificado
+        add_label("🔐 Certificado Digital")
+        f_cert = ctk.CTkFrame(form_frame, fg_color="transparent")
+        f_cert.grid(row=row, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
+        f_cert.grid_columnconfigure(0, weight=1)
+        ent_cert = ctk.CTkEntry(f_cert, placeholder_text="Caminho do certificado .pfx/.p12", height=34, fg_color="#f8fafc", text_color="#0f1720")
+        ent_cert.grid(row=0, column=0, sticky="ew")
+        ent_cert.insert(0, dados.get("certificado_a1_path", ""))
+        setattr(win, "ent_certificado_a1", ent_cert)
+        ctk.CTkButton(f_cert, text="Escolher", width=90, command=lambda: self._escolher_certificado_estab(win)).grid(row=0, column=1, padx=(8, 0))
+        row += 1
+        add_entry("ent_cert_senha", "Senha do certificado (vazio mantém salva)", "", show="*")
+
+        # Ambiente
+        add_label("🌍 Ambiente")
+        add_combo("ent_ambiente", ["homologacao", "producao"], dados.get("ambiente", "homologacao"))
+        add_check("ent_transmissao_homologacao", "Permitir transmissão em homologação", bool(dados.get("transmissao_homologacao_autorizada", 0)))
+
+        # ACBr
+        add_label("⚙️ ACBr")
+        f_acbr = ctk.CTkFrame(form_frame, fg_color="transparent")
+        f_acbr.grid(row=row, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
+        f_acbr.grid_columnconfigure(0, weight=1)
+        ent_acbr = ctk.CTkEntry(f_acbr, placeholder_text="Pasta da ACBrLib", height=34, fg_color="#f8fafc", text_color="#0f1720")
+        ent_acbr.grid(row=0, column=0, sticky="ew")
+        ent_acbr.insert(0, dados.get("acbr_path", ""))
+        setattr(win, "ent_acbr_path", ent_acbr)
+        ctk.CTkButton(f_acbr, text="Escolher", width=90, command=lambda: self._escolher_pasta_acbr_estab(win)).grid(row=0, column=1, padx=(8, 0))
+        row += 1
+        
+        f_storage = ctk.CTkFrame(form_frame, fg_color="transparent")
+        f_storage.grid(row=row, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
+        f_storage.grid_columnconfigure(0, weight=1)
+        ent_storage = ctk.CTkEntry(f_storage, placeholder_text="Diretório de armazenamento XML", height=34, fg_color="#f8fafc", text_color="#0f1720")
+        ent_storage.grid(row=0, column=0, sticky="ew")
+        ent_storage.insert(0, dados.get("acbr_storage_path", ""))
+        setattr(win, "ent_acbr_storage", ent_storage)
+        ctk.CTkButton(f_storage, text="Escolher", width=90, command=lambda: self._escolher_storage_estab(win)).grid(row=0, column=1, padx=(8, 0))
+        row += 1
+
+        add_combo("ent_acbr_modo", ["lib", "monitor"], dados.get("acbr_modo", "lib"))
+        add_entry("ent_acbr_ini", "acbrlib.ini", dados.get("acbr_ini", "acbrlib.ini"))
+        add_entry("ent_acbr_crypt", "Chave de criptografia", dados.get("acbr_crypt_key", ""))
+        add_entry("ent_acbr_token", "Token ACBr", dados.get("acbr_token", ""))
+
+        # NF-e/NFC-e
+        add_label("📄 NF-e / NFC-e")
+        add_entry("ent_nfe_serie", "Série NF-e", str(dados.get("nfe_serie", 1)))
+        add_entry("ent_nfe_prox_num", "Próximo nº NF-e", str(dados.get("nfe_proximo_numero", 1)))
+        add_entry("ent_nfce_serie", "Série NFC-e", str(dados.get("nfce_serie", 1)))
+        add_entry("ent_nfce_prox_num", "Próximo nº NFC-e", str(dados.get("nfce_proximo_numero", 1)))
+        add_entry("ent_nfce_csc_id", "CSC ID", dados.get("nfce_csc_id", ""))
+        add_entry("ent_nfce_csc_token", "CSC Token", dados.get("nfce_csc_token", ""))
+
+        # NFS-e
+        add_label("🏙️ NFS-e")
+        add_entry("ent_nfse_im", "Inscrição Municipal Prestador", dados.get("nfse_prestador_inscricao_municipal", ""))
+        add_entry("ent_nfse_cod_ibge", "Código IBGE Município", dados.get("nfse_codigo_ibge", ""))
+        add_entry("ent_nfse_item_lista", "Item Lista Serviço", dados.get("nfse_item_lista_servico", ""))
+        add_entry("ent_nfse_cod_servico", "Código Serviço", dados.get("nfse_codigo_servico", ""))
+        add_entry("ent_nfse_aliquota", "Alíquota ISS (%)", dados.get("nfse_aliquota_iss", ""))
+        add_entry("ent_nfse_regime", "Regime Tributário", dados.get("nfse_regime_tributario", ""))
+        add_entry("ent_nfse_provedor", "Provedor (ex: ginfes, dsf, abi)", dados.get("nfse_provedor", ""))
+        add_entry("ent_nfse_homolog_url", "URL Homologação", dados.get("nfse_homologacao_url", ""))
+        add_entry("ent_nfse_producao_url", "URL Produção", dados.get("nfse_producao_url", ""))
+        add_entry("ent_nfse_serie", "Série NFS-e", str(dados.get("nfse_serie", 1)))
+        add_entry("ent_nfse_prox_num", "Próximo nº NFS-e", str(dados.get("nfse_proximo_numero", 1)))
+
+        # Ativo
+        add_check("ent_ativo", "Estabelecimento ativo", bool(dados.get("ativo", 1)))
+
+        # Buttons
+        btn_frame = ctk.CTkFrame(win, fg_color="transparent")
+        btn_frame.pack(fill="x", padx=10, pady=10)
+        
+        def salvar():
+            self._salvar_estabelecimento(win, estab_id, parent_win)
+        
+        ctk.CTkButton(btn_frame, text="💾 Salvar", command=salvar, fg_color="#22c55e", hover_color="#16a34a", width=120).pack(side="right", padx=5)
+        ctk.CTkButton(btn_frame, text="Cancelar", command=win.destroy, fg_color="#6b7280", hover_color="#4b5563", width=100).pack(side="right", padx=5)
+
+    def _escolher_certificado_estab(self, win):
+        caminho = filedialog.askopenfilename(
+            parent=win, title="Selecionar certificado A1",
+            filetypes=[("Certificado A1", "*.pfx;*.p12"), ("Todos", "*.*")]
+        )
+        if caminho:
+            win.ent_certificado_a1.delete(0, "end")
+            win.ent_certificado_a1.insert(0, caminho)
+
+    def _escolher_pasta_acbr_estab(self, win):
+        caminho = filedialog.askdirectory(parent=win, title="Selecionar pasta da ACBrLib")
+        if caminho:
+            win.ent_acbr_path.delete(0, "end")
+            win.ent_acbr_path.insert(0, caminho)
+
+    def _escolher_storage_estab(self, win):
+        caminho = filedialog.askdirectory(parent=win, title="Selecionar diretório de armazenamento")
+        if caminho:
+            win.ent_acbr_storage.delete(0, "end")
+            win.ent_acbr_storage.insert(0, caminho)
+
+    def _salvar_estabelecimento(self, win, estab_id, parent_win):
+        """Salva estabelecimento no banco."""
+        def get_val(attr):
+            widget = getattr(win, attr, None)
+            if widget is None:
+                return ""
+            if isinstance(widget, tk.BooleanVar):
+                return 1 if widget.get() else 0
+            if isinstance(widget, ctk.CTkComboBox):
+                val = widget.get()
+                if attr == "ent_crt":
+                    return {"1 - Simples Nacional": 1, "2 - Simples Excesso": 2, "3 - Regime Normal": 3}.get(val, 1)
+                return val
+            return widget.get().strip()
+
+        dados = {
+            "codigo": get_val("ent_codigo"),
+            "razao_social": get_val("ent_razao_social"),
+            "nome_fantasia": get_val("ent_nome_fantasia"),
+            "cnpj": get_val("ent_cnpj"),
+            "ie": get_val("ent_ie"),
+            "im": get_val("ent_im"),
+            "cnae": get_val("ent_cnae"),
+            "crt": get_val("ent_crt"),
+            "regime_tributario": get_val("ent_regime_tributario"),
+            "endereco_logradouro": get_val("ent_logradouro"),
+            "endereco_numero": get_val("ent_numero"),
+            "endereco_complemento": get_val("ent_complemento"),
+            "endereco_bairro": get_val("ent_bairro"),
+            "endereco_cep": get_val("ent_cep"),
+            "endereco_cidade": get_val("ent_cidade"),
+            "endereco_uf": get_val("ent_uf"),
+            "endereco_cmun": get_val("ent_cmun"),
+            "telefone": get_val("ent_telefone"),
+            "email": get_val("ent_email"),
+            "certificado_a1_path": get_val("ent_certificado_a1"),
+            "certificado_senha_dpapi": get_val("ent_cert_senha") if get_val("ent_cert_senha") else None,
+            "ambiente": get_val("ent_ambiente"),
+            "acbr_path": get_val("ent_acbr_path"),
+            "acbr_storage_path": get_val("ent_acbr_storage"),
+            "acbr_ini": get_val("ent_acbr_ini"),
+            "acbr_crypt_key": get_val("ent_acbr_crypt"),
+            "acbr_modo": get_val("ent_acbr_modo"),
+            "acbr_token": get_val("ent_acbr_token"),
+            "modalidade_fiscal": "nfe",
+            "nfe_serie": int(get_val("ent_nfe_serie") or 1),
+            "nfe_proximo_numero": int(get_val("ent_nfe_prox_num") or 1),
+            "nfce_serie": int(get_val("ent_nfce_serie") or 1),
+            "nfce_proximo_numero": int(get_val("ent_nfce_prox_num") or 1),
+            "nfce_csc_id": get_val("ent_nfce_csc_id"),
+            "nfce_csc_token": get_val("ent_nfce_csc_token"),
+            "nfse_prestador_inscricao_municipal": get_val("ent_nfse_im"),
+            "nfse_codigo_ibge": get_val("ent_nfse_cod_ibge"),
+            "nfse_item_lista_servico": get_val("ent_nfse_item_lista"),
+            "nfse_codigo_servico": get_val("ent_nfse_cod_servico"),
+            "nfse_aliquota_iss": get_val("ent_nfse_aliquota"),
+            "nfse_regime_tributario": get_val("ent_nfse_regime"),
+            "nfse_provedor": get_val("ent_nfse_provedor"),
+            "nfse_homologacao_url": get_val("ent_nfse_homolog_url"),
+            "nfse_producao_url": get_val("ent_nfse_producao_url"),
+            "nfse_serie": int(get_val("ent_nfse_serie") or 1),
+            "nfse_proximo_numero": int(get_val("ent_nfse_prox_num") or 1),
+            "transmissao_homologacao_autorizada": get_val("ent_transmissao_homologacao"),
+            "ativo": get_val("ent_ativo"),
+        }
+
+        # Validar obrigatórios
+        if not dados["codigo"] or not dados["razao_social"] or not dados["cnpj"]:
+            messagebox.showerror("Erro", "Código, Razão Social e CNPJ são obrigatórios.", parent=win)
+            return
+
+        try:
+            from configuracao_fiscal import _salvar_estabelecimento_fiscal
+            _salvar_estabelecimento_fiscal(dados)
+            messagebox.showinfo("Sucesso", "Estabelecimento salvo com sucesso!", parent=win)
+            win.destroy()
+            # Refresh parent
+            if hasattr(parent_win, "_carregar_estabelecimentos"):
+                parent_win._carregar_estabelecimentos()
+            self._atualizar_label_estabelecimentos()
+        except Exception as e:
+            messagebox.showerror("Erro", f"Falha ao salvar estabelecimento:\n{e}", parent=win)
+
+    def _excluir_estabelecimento(self, tree, parent_win):
+        """Exclui estabelecimento selecionado."""
+        item = tree.selection()
+        if not item:
+            return
+        estab_id = int(item[0])
+        if estab_id == 1:
+            messagebox.showwarning("Aviso", "Não é possível excluir o estabelecimento padrão (ID=1).", parent=parent_win)
+            return
+        if not messagebox.askyesno("Confirmar", "Excluir este estabelecimento fiscal?", parent=parent_win):
+            return
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM estabelecimentos_fiscais WHERE id = ?", (estab_id,))
+                conn.commit()
+            if hasattr(parent_win, "_carregar_estabelecimentos"):
+                parent_win._carregar_estabelecimentos()
+            self._atualizar_label_estabelecimentos()
+        except Exception as e:
+            messagebox.showerror("Erro", f"Falha ao excluir:\n{e}", parent=parent_win)
+
+    def _definir_padrao_estabelecimento(self, tree, parent_win):
+        """Define estabelecimento como padrão (move para ID=1 ou marca como principal)."""
+        item = tree.selection()
+        if not item:
+            return
+        estab_id = int(item[0])
+        if estab_id == 1:
+            messagebox.showinfo("Info", "Este já é o estabelecimento padrão.", parent=parent_win)
+            return
+        # Trocar dados com ID=1
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT * FROM estabelecimentos_fiscais WHERE id = 1")
+                padrao = cursor.fetchone()
+                cursor.execute("SELECT * FROM estabelecimentos_fiscais WHERE id = ?", (estab_id,))
+                novo = cursor.fetchone()
+                if padrao and novo:
+                    # Trocar códigos e manter ID=1 como padrão
+                    cols = [d[0] for d in cursor.description]
+                    padrao_dict = dict(zip(cols, padrao))
+                    novo_dict = dict(zip(cols, novo))
+                    # Manter IDs, trocar dados
+                    padrao_dict.pop("id")
+                    novo_dict.pop("id")
+                    cursor.execute(
+                        """UPDATE estabelecimentos_fiscais SET
+                            codigo=?, razao_social=?, nome_fantasia=?, cnpj=?, ie=?, im=?, cnae=?, crt=?,
+                            regime_tributario=?, endereco_logradouro=?, endereco_numero=?, endereco_complemento=?,
+                            endereco_bairro=?, endereco_cep=?, endereco_cidade=?, endereco_uf=?, endereco_cmun=?,
+                            telefone=?, email=?, certificado_a1_path=?, certificado_senha_dpapi=?, ambiente=?,
+                            acbr_path=?, acbr_storage_path=?, acbr_ini=?, acbr_crypt_key=?, acbr_modo=?,
+                            acbr_token=?, modalidade_fiscal=?, nfe_serie=?, nfe_proximo_numero=?,
+                            nfce_serie=?, nfce_proximo_numero=?, nfce_csc_id=?, nfce_csc_token=?,
+                            nfse_prestador_inscricao_municipal=?, nfse_codigo_ibge=?,
+                            nfse_item_lista_servico=?, nfse_codigo_servico=?, nfse_aliquota_iss=?,
+                            nfse_regime_tributario=?, nfse_provedor=?, nfse_homologacao_url=?,
+                            nfse_producao_url=?, nfse_serie=?, nfse_proximo_numero=?,
+                            transmissao_homologacao_autorizada=?, ativo=?
+                           WHERE id = 1""",
+                        tuple(padrao_dict.values())
+                    )
+                    # O antigo padrão vira o novo ID
+                    cursor.execute(
+                        """UPDATE estabelecimentos_fiscais SET
+                            codigo=?, razao_social=?, nome_fantasia=?, cnpj=?, ie=?, im=?, cnae=?, crt=?,
+                            regime_tributario=?, endereco_logradouro=?, endereco_numero=?, endereco_complemento=?,
+                            endereco_bairro=?, endereco_cep=?, endereco_cidade=?, endereco_uf=?, endereco_cmun=?,
+                            telefone=?, email=?, certificado_a1_path=?, certificado_senha_dpapi=?, ambiente=?,
+                            acbr_path=?, acbr_storage_path=?, acbr_ini=?, acbr_crypt_key=?, acbr_modo=?,
+                            acbr_token=?, modalidade_fiscal=?, nfe_serie=?, nfe_proximo_numero=?,
+                            nfce_serie=?, nfce_proximo_numero=?, nfce_csc_id=?, nfce_csc_token=?,
+                            nfse_prestador_inscricao_municipal=?, nfse_codigo_ibge=?,
+                            nfse_item_lista_servico=?, nfse_codigo_servico=?, nfse_aliquota_iss=?,
+                            nfse_regime_tributario=?, nfse_provedor=?, nfse_homologacao_url=?,
+                            nfse_producao_url=?, nfse_serie=?, nfse_proximo_numero=?,
+                            transmissao_homologacao_autorizada=?, ativo=?
+                           WHERE id = ?""",
+                        tuple(novo_dict.values()) + (estab_id,)
+                    )
+                    conn.commit()
+            if hasattr(parent_win, "_carregar_estabelecimentos"):
+                parent_win._carregar_estabelecimentos()
+            self._atualizar_label_estabelecimentos()
+            messagebox.showinfo("Sucesso", "Estabelecimento padrão alterado!", parent=parent_win)
+        except Exception as e:
+            messagebox.showerror("Erro", f"Falha ao definir padrão:\n{e}", parent=parent_win)
 
     def _descobrir_oficina_udp_cfg(self, timeout_total=5.0):
         payload = json.dumps({
@@ -1883,12 +3467,13 @@ class FrmDadosOficina(ctk.CTkToplevel):
         def executar():
             try:
                 if autenticar:
-                    ok, msg, _email = conectar_google_drive_usuario(
+                    ok, msg, email_oauth = conectar_google_drive_usuario(
                         login_hint=email, timeout=15, cancelar=cancelar
                     )
                     if not ok:
                         resultados.put(("conexao" if somente_conectar else "fim", False, msg))
                         return
+                    resultados.put(("email_sucesso", True, email_oauth))
                     if somente_conectar:
                         resultados.put(("conexao", True, msg))
                         return
@@ -1965,6 +3550,10 @@ class FrmDadosOficina(ctk.CTkToplevel):
         if etapa == "conexao":
             self._finalizar_backup_drive("Google Drive conectado." if ok else "Falha na conexão Google Drive.")
             if ok:
+                try:
+                    agendar_sincronizacao_email_oficina_central()
+                except Exception:
+                    pass
                 messagebox.showinfo(
                     "Google Drive",
                     f"{msg}\n\nA sincronização automática permanece desativada por segurança; use o backup manual.",
@@ -1972,6 +3561,10 @@ class FrmDadosOficina(ctk.CTkToplevel):
                 )
             else:
                 messagebox.showwarning("Google Drive", msg or "Falha na conexão.", parent=self)
+            return
+        if etapa == "email_sucesso":
+            self.ent_email.insert(0, msg)
+            self.after(100, self._acompanhar_backup_drive)
             return
         self._finalizar_backup_drive("Backup concluído." if ok else "Falha ao executar backup.")
         if ok:
@@ -2176,6 +3769,11 @@ class FrmDadosOficina(ctk.CTkToplevel):
         token_fiscal = self.ent_fiscal_token.get().strip()
         cert_a1_fiscal = self.ent_fiscal_cert_a1.get().strip()
         modalidade_fiscal = "nfse" if "NFS-e" in str(self.var_modalidade_fiscal.get()) else "nfe"
+        ambiente_fiscal = "producao" if str(self.var_ambiente_fiscal.get()).lower().startswith("produÃ§Ã£o") else "homologacao"
+        senha_certificado = self.ent_fiscal_senha.get()
+        pasta_acbr_lib = self.ent_acbr_dll_dir.get().strip()
+        diretorio_fiscal = self.ent_diretorio_fiscal.get().strip()
+        modalidade_emissao = str(self.var_modalidade_emissao.get()).strip().lower()
 
         if not nome:
             messagebox.showwarning("Atenção", "Informe o nome da oficina.", parent=self)
@@ -2187,46 +3785,58 @@ class FrmDadosOficina(ctk.CTkToplevel):
                 cursor.execute(
                     """
                     INSERT OR REPLACE INTO dados_oficina
-                        (id, nome_oficina, endereco_oficina, telefone_oficina, chave_pix, logo_path, logo_patrocinador_path, cnpj_oficina)
+                        (id, nome_oficina, endereco_oficina, telefone_oficina, chave_pix, logo_path, logo_patrocinador_path, cnpj_oficina, modalidade_emissao)
                     VALUES
-                        (1, ?, ?, ?, ?, ?, ?, ?)
+                        (1, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (nome, endereco, telefone, pix, logo, logo_dir, cnpj)
+                    (nome, endereco, telefone, pix, logo, logo_dir, cnpj, modalidade_emissao)
                 )
                 conn.commit()
         except Exception as e:
             messagebox.showerror("Erro", f"Não foi possível salvar dados da oficina: {e}", parent=self)
             return
 
-        try:
-            cfg_atual = carregar_configuracao_fiscal()
-            parametros = dict(cfg_atual.parametros_gerais or {}) if isinstance(cfg_atual.parametros_gerais, dict) else {}
-            parametros.update(
-                {
-                    "provedor": "acbr",
-                    "acbr_modo": str(parametros.get("acbr_modo") or "monitor").strip().lower() or "monitor",
-                    "emitente_cnpj": cnpj_fiscal,
-                    "emitente_ie": ie_fiscal,
-                    "acbr_token": token_fiscal,
-                    "modalidade_fiscal": modalidade_fiscal,
-                    "acbr_certificado_a1_path": cert_a1_fiscal,
-                    "certificado_a1_path": cert_a1_fiscal,
-                }
-            )
-            salvar_configuracao_fiscal(
-                ConfiguracaoFiscal(
-                    api_key_plugnotas=str(cfg_atual.api_key_plugnotas or "").strip(),
-                    api_key_focusnfe=str(cfg_atual.api_key_focusnfe or "").strip(),
-                    ambiente=str(cfg_atual.ambiente or "homologacao").strip().lower() or "homologacao",
-                    parametros_gerais=parametros,
+        if modalidade_emissao != "portais":
+            try:
+                cfg_atual = carregar_configuracao_fiscal()
+                parametros = dict(cfg_atual.parametros_gerais or {}) if isinstance(cfg_atual.parametros_gerais, dict) else {}
+                parametros.update(
+                    {
+                        "provedor": "acbr",
+                        "acbr_modo": "lib",
+                        "emitente_cnpj": cnpj_fiscal,
+                        "emitente_ie": ie_fiscal,
+                        "acbr_token": token_fiscal,
+                        "modalidade_fiscal": modalidade_fiscal,
+                        "acbr_certificado_a1_path": cert_a1_fiscal,
+                        "certificado_a1_path": cert_a1_fiscal,
+                        "ambiente": ambiente_fiscal,
+                        "acbr_path": pasta_acbr_lib,
+                        "acbr_storage_path": diretorio_fiscal,
+                        "acbr_transmissao_homologacao_autorizada": bool(self.var_transmissao_homologacao.get()),
+                    }
                 )
-            )
-        except Exception as e:
-            messagebox.showwarning(
-                "Configuração Fiscal",
-                f"Dados da oficina salvos, mas houve falha ao salvar configuração fiscal: {e}",
-                parent=self,
-            )
+                if getattr(self, "_limpar_senha_certificado", False):
+                    parametros.pop("acbr_certificado_senha_dpapi", None)
+                elif senha_certificado:
+                    from core.fiscal.seguranca import proteger_senha_certificado
+
+                    parametros["acbr_certificado_senha_dpapi"] = proteger_senha_certificado(senha_certificado)
+                parametros.pop("acbr_certificado_senha", None)
+                salvar_configuracao_fiscal(
+                    ConfiguracaoFiscal(
+                        api_key_plugnotas=str(cfg_atual.api_key_plugnotas or "").strip(),
+                        api_key_focusnfe=str(cfg_atual.api_key_focusnfe or "").strip(),
+                        ambiente=ambiente_fiscal,
+                        parametros_gerais=parametros,
+                    )
+                )
+            except Exception as e:
+                messagebox.showwarning(
+                    "Configuração Fiscal",
+                    f"Dados da oficina salvos, mas houve falha ao salvar configuração fiscal: {e}",
+                    parent=self,
+                )
 
         # Inicializa o Firebase após salvar localmente
         self.inicializar_firebase()
@@ -2562,6 +4172,7 @@ class FrmBaixaRecibo(ctk.CTkToplevel):
         self.tab_recibos.column("saldo", width=120, anchor="e")
         self.tab_recibos.column("status", width=110, anchor="center")
         self.tab_recibos.pack(fill="both", expand=True, padx=16, pady=16)
+        self.tab_recibos.tag_configure("reprovado", foreground="#e74c3c")
         self.tab_recibos.bind("<<TreeviewSelect>>", self._selecionar_os)
         self.tab_recibos.bind("<Double-1>", self.gerar_recibo_selecionado)
 
@@ -2610,15 +4221,19 @@ class FrmBaixaRecibo(ctk.CTkToplevel):
                     """
                     SELECT id, cliente, equipamento, defeito, valor_total, sinal, saldo, status, data
                     FROM orcamentos_aguardo
-                    WHERE UPPER(COALESCE(status, '')) = 'FINALIZADO'
-                      AND UPPER(COALESCE(status_entrega, '')) <> 'ENTREGUE'
+                    WHERE UPPER(COALESCE(status, '')) IN ('FINALIZADO', 'REPROVADO', 'REPROVADA')
+                      AND UPPER(COALESCE(status_entrega, '')) NOT IN ('ENTREGUE', 'DEVOLVIDA')
                     ORDER BY id DESC
                     """
                 )
                 rows = cursor.fetchall()
 
+            tem_reprovado = False
             for row in rows:
                 os_id, cliente, equipamento, _defeito, valor_total, _sinal, saldo, status, data = row
+                status_texto = str(status or "").strip().upper()
+                eh_reprovado = status_texto in ("REPROVADO", "REPROVADA")
+                tem_reprovado = tem_reprovado or eh_reprovado
                 item_id = self.tab_recibos.insert(
                     "",
                     "end",
@@ -2629,13 +4244,17 @@ class FrmBaixaRecibo(ctk.CTkToplevel):
                         data or "-",
                         f"R$ {float(valor_total or 0):.2f}",
                         f"R$ {float(saldo or 0):.2f}",
-                        status or "",
+                        status_texto or status or "",
                     ),
+                    tags=("reprovado",) if eh_reprovado else (),
                 )
                 self._dados_por_item[item_id] = row
 
             if rows:
-                self.lbl_info_recibo.configure(text=f"{len(rows)} O.S. finalizada(s) pronta(s) para baixa.")
+                if tem_reprovado:
+                    self.lbl_info_recibo.configure(text=f"{len(rows)} O.S. pronta(s) para baixa/devolucao (reprovadas em vermelho).")
+                else:
+                    self.lbl_info_recibo.configure(text=f"{len(rows)} O.S. finalizada(s) pronta(s) para baixa.")
             else:
                 self.lbl_info_recibo.configure(text=t("ui_nenhuma_o_s_finalizada_pendente_de_baixa"))
         except Exception as exc:
@@ -2756,6 +4375,59 @@ class FrmBaixaRecibo(ctk.CTkToplevel):
         dialogo.wait_window()
         return resultado["pagamentos"]
 
+    def _registrar_devolucao_selecionada(self, dados_os, num_os):
+        confirmar = messagebox.askyesno(
+            "Confirmar devolucao",
+            f"A O.S. {num_os} foi reprovada pelo cliente.\n\n"
+            "Confirmar a devolucao fisica do equipamento? Nenhum recebimento sera lancado.",
+            parent=self,
+        )
+        if not confirmar:
+            return
+
+        try:
+            nova_devolucao = registrar_devolucao_reprovada(
+                dados_os,
+                usuario=str(getattr(self.master, "usuario", "") or ""),
+            )
+            self._atualizar_apos_entrega()
+        except Exception as exc:
+            messagebox.showerror(
+                "Devolucao",
+                f"Nao foi possivel registrar a devolucao da O.S. {num_os}: {exc}",
+                parent=self,
+            )
+            return
+
+        try:
+            caminho_pdf = salvar_recibo_devolucao_com_dialogo(self, dados_os)
+        except Exception as exc:
+            messagebox.showwarning(
+                "Devolucao registrada",
+                f"A devolucao da O.S. {num_os} foi registrada. "
+                f"O recibo nao foi salvo devido a um erro: {exc}",
+                parent=self,
+            )
+            return
+
+        prefixo = (
+            f"A devolucao da O.S. {num_os} ja estava registrada; nenhum lancamento foi duplicado."
+            if not nova_devolucao
+            else f"A devolucao da O.S. {num_os} foi registrada."
+        )
+        if caminho_pdf:
+            messagebox.showinfo(
+                "Devolucao registrada",
+                f"{prefixo}\n\nRecibo salvo em:\n{caminho_pdf}",
+                parent=self,
+            )
+        else:
+            messagebox.showinfo(
+                "Devolucao registrada",
+                f"{prefixo}\nO salvamento do recibo foi cancelado; a devolucao permanece registrada.",
+                parent=self,
+            )
+
     def gerar_recibo_selecionado(self, _event=None):
         dados_os = self._selecionar_os()
         if not dados_os:
@@ -2763,6 +4435,10 @@ class FrmBaixaRecibo(ctk.CTkToplevel):
             return
 
         num_os = int(dados_os[0])
+        status_selecionado = str(dados_os[7] or "").strip().upper() if len(dados_os) > 7 else ""
+        if status_selecionado in ("REPROVADO", "REPROVADA"):
+            self._registrar_devolucao_selecionada(dados_os, num_os)
+            return
         confirmar = messagebox.askyesno(
             "Confirmar entrega",
             f"Confirma o recebimento e a entrega da O.S. {num_os}?\n\n"
@@ -2819,6 +4495,57 @@ class FrmBaixaRecibo(ctk.CTkToplevel):
 
 
 # =================================================================
+# DASHBOARD — FRS LOGÍSTICA (paleta de status aprovada)
+# =================================================================
+_CORES_STATUS_RASTREIO = {
+    "azul": "#2563eb",
+    "amarelo": "#f1c40f",
+    "laranja": "#e67e22",
+    "vermelho": "#e74c3c",
+    "verde": "#27ae60",
+    "neutro": "#7f8c8d",
+}
+
+
+def _classificacao_status_rastreio(status):
+    """Mapeia um status externo para (cor, chave_i18n) pela paleta aprovada.
+
+    Azul=etiqueta gerada, Amarelo=postado, Laranja=em trânsito,
+    Vermelho=pendente, Verde=entregue. Estados desconhecidos/erros recebem
+    apresentação neutra (nunca verde nem classificação inventada).
+    """
+    chave = str(status or "").strip().upper()
+    if chave in {"ETIQUETA_GERADA", "GENERATED", "LABEL", "LABEL_GENERATED", "ETIQUETA"}:
+        return "azul", "ui_status_etiqueta_gerada"
+    if chave in {"POSTADO", "POSTED"}:
+        return "amarelo", "ui_status_postado"
+    if chave in {"EM_TRANSITO", "EM TRÂNSITO", "EM TRANITO", "IN_TRANSIT", "EM_ROTA"}:
+        return "laranja", "ui_status_em_transito"
+    if chave in {"ENTREGUE", "DELIVERED", "ENTREGUE_CONFIRMADO"}:
+        return "verde", "ui_status_entregue"
+    if chave in {
+        "CONTRATADO", "READY", "PAGO", "PENDENTE", "AGUARDANDO",
+        "NAO_POSTADO", "NÃO POSTADO", "NOT_POSTED", "PENDENTE_POSTAGEM",
+    }:
+        return "vermelho", "ui_status_pendente"
+    if chave in {"CANCELADO", "CANCELLED"}:
+        return "neutro", "ui_status_cancelado"
+    if chave in {"ERRO", "ERROR", ""}:
+        return "neutro", "ui_status_indisponivel"
+    return "neutro", "ui_status_desconhecido"
+
+
+def _modo_dashboard(role):
+    """Modo do dashboard por perfil. Todos os perfis incluem o painel LOG."""
+    role_norm = str(role or "").strip().upper()
+    if role_norm == "OFICINA":
+        return "OFICINA"
+    if role_norm == "VENDEDOR":
+        return "PDV"
+    return "COMPLETO"
+
+
+# =================================================================
 # MENU PRINCIPAL
 # =================================================================
 class FrmMenu(ctk.CTk):
@@ -2835,6 +4562,8 @@ class FrmMenu(ctk.CTk):
         self._senha_login = senha_login or ""
         self._backup_nuvem_executado = False
         self._primeira_instalacao_checada = False
+        self._contador_licenca_agendado = False
+        self._contador_licenca_tentativas = 0
         self._janela_gestao_os = None
         self._janela_os_atual = None
         self._ultima_os_contexto = None
@@ -2981,11 +4710,11 @@ class FrmMenu(ctk.CTk):
             botoes_menu.append((f"📋  {t('menu_nova_os')}", self.abrir_os, "#27ae60"))
             botoes_menu.append((f"🔍  {t('menu_consulta')}", self.abrir_gestao_os, "#d35400"))
             botoes_menu.append((f"🧾  {t('menu_recibos')}", self.gerar_recibo_menu_lateral, "#8e6b3b"))
-        
+
         if self.role in ("ADMIN", "VENDEDOR"):
             botoes_menu.append((f"🧾  {t('menu_pdv')}", self.abrir_pdv, "#1abc9c"))
             botoes_menu.append((f"📦  {t('menu_estoque')}", self.abrir_produtos, "#e67e22"))
-        
+
         if self.role == "ADMIN":
             botoes_menu.append((f"💰  {t('menu_financeiro')}", self.abrir_caixa, "#16a085"))
 
@@ -2994,8 +4723,8 @@ class FrmMenu(ctk.CTk):
         if self.role == "ADMIN":
             botoes_menu.extend([
                 (f"👤  {t('menu_novo_usuario')}", self.abrir_cadastro_usuario, "#2980b9"),
-                (f"📊  {t('menu_relatorio')}", self.abrir_relatorio, "#6c3483"),
                 (f"🏪  {t('menu_dados_oficina')}", self.abrir_dados_oficina, "#7f8c8d"),
+                (f"📋  {t('menu_central_notas', default='Central de Notas')}", self.abrir_central_notas_fiscais, "#8b5cf6"),
                 (f"⬇️  {t('menu_buscar_atualizacoes')}", self.buscar_atualizacoes, "#2c3e50"),
             ])
 
@@ -3030,6 +4759,14 @@ class FrmMenu(ctk.CTk):
             except Exception:
                 pass
         self._iniciar_auto_refresh_dashboard()
+        
+        # Verificar alertas de manutenção preventiva (15 dias e 5 dias)
+        self.after(2000, self._verificar_alertas_manutencao_preventiva)
+        
+        try:
+            garantir_estrutura_fornecedores()
+        except Exception as exc_fornec:
+            logger.exception("Falha ao garantir estrutura de fornecedores: %s", exc_fornec)
         self.after_idle(self._mostrar_menu_pronto)
 
     # Seleção manual de idioma removida (métodos antigos de troca/salvamento):
@@ -3060,8 +4797,8 @@ class FrmMenu(ctk.CTk):
         if self.role == "ADMIN":
             botoes_menu.extend([
                 (f"👤  {t('menu_novo_usuario')}", self.abrir_cadastro_usuario, "#2980b9"),
-                (f"📊  {t('menu_relatorio')}", self.abrir_relatorio, "#6c3483"),
                 (f"🏪  {t('menu_dados_oficina')}", self.abrir_dados_oficina, "#7f8c8d"),
+                (f"📋  {t('menu_central_notas', default='Central de Notas')}", self.abrir_central_notas_fiscais, "#8b5cf6"),
                 (f"⬇️  {t('menu_buscar_atualizacoes')}", self.buscar_atualizacoes, "#2c3e50"),
             ])
 
@@ -3180,6 +4917,189 @@ class FrmMenu(ctk.CTk):
         # Executa após estabilizar a UI para não conflitar com popup de primeira instalação.
         self._abandono_alerta_after_id = self.after(1800, self._verificar_abandono_90_dias_na_inicializacao)
 
+    # ============================================================
+    # MANUTENÇÃO PREVENTIVA - ALERTAS E POPUPS
+    # ============================================================
+
+    def _verificar_alertas_manutencao_preventiva(self):
+        """Verifica e exibe alertas de manutenção preventiva (15 dias e 5 dias)."""
+        if not self.winfo_exists() or self._encerrando_aplicacao:
+            return
+        try:
+            from core.os_service import verificar_e_preparar_alerta_15_dias, verificar_e_preparar_alerta_5_dias
+            
+            # Alerta de 15 dias
+            alertas_15 = verificar_e_preparar_alerta_15_dias()
+            for alerta in alertas_15:
+                self._exibir_popup_alerta_manutencao(alerta, "15_dias")
+            
+            # Alerta de 5 dias
+            alertas_5 = verificar_e_preparar_alerta_5_dias()
+            for alerta in alertas_5:
+                self._exibir_popup_alerta_manutencao(alerta, "5_dias")
+        except Exception as e:
+            logger.warning("Falha ao verificar alertas de manutenção preventiva: %s", e)
+
+    def _exibir_popup_alerta_manutencao(self, alerta: dict, tipo_alerta: str):
+        """Exibe popup de alerta de manutenção preventiva."""
+        if not self.winfo_exists() or self._encerrando_aplicacao:
+            return
+        
+        dias = alerta.get("dias_restantes", 0)
+        cliente = alerta.get("cliente", "—")
+        os_id = alerta.get("os_id", 0)
+        equipamento = alerta.get("equipamento", "—")
+        proxima_revisao = alerta.get("proxima_revisao", "—")
+        
+        if tipo_alerta == "15_dias":
+            titulo = "⚠️ Manutenção Preventiva Próxima (15 dias)"
+            msg_principal = f"A manutenção preventiva deste cliente está a aproximadamente 15 dias de vencer."
+            cor_botao = "#f59e0b"
+        else:
+            titulo = "🔴 Manutenção Preventiva Urgente (5 dias)"
+            msg_principal = f"A manutenção preventiva deste cliente está a aproximadamente 5 dias de vencer e não houve contato registrado."
+            cor_botao = "#ef4444"
+        
+        win = ctk.CTkToplevel(self)
+        win.title(titulo)
+        win.geometry("520x480")
+        win.resizable(False, False)
+        win.configure(fg_color="#0f1720")
+        win.grab_set()
+        win.focus_force()
+        
+        # Centralizar na tela
+        win.update_idletasks()
+        x = (win.winfo_screenwidth() // 2) - (520 // 2)
+        y = (win.winfo_screenheight() // 2) - (480 // 2)
+        win.geometry(f"+{x}+{y}")
+        
+        frame = ctk.CTkFrame(win, fg_color="transparent")
+        frame.pack(fill="both", expand=True, padx=20, pady=20)
+        
+        # Ícone e título
+        ctk.CTkLabel(frame, text=titulo, font=("Arial", 16, "bold"), text_color="orange").pack(pady=(0, 10))
+        
+        # Informações do cliente/OS
+        info_frame = ctk.CTkFrame(frame, fg_color="#1f2a38", corner_radius=12)
+        info_frame.pack(fill="x", pady=(0, 15))
+        info_frame.grid_columnconfigure(1, weight=1)
+        
+        infos = [
+            ("Cliente", cliente),
+            ("O.S. de Origem", f"#{os_id}"),
+            ("Equipamento", equipamento),
+            ("Próxima Manutenção Prevista", proxima_revisao),
+            (f"Faltam ~{dias} dias", ""),
+        ]
+        
+        for i, (label, valor) in enumerate(infos):
+            ctk.CTkLabel(info_frame, text=f"{label}:", font=("Arial", 12, "bold"), text_color="#ecf0f1").grid(row=i, column=0, padx=15, pady=5, sticky="w")
+            if valor:
+                ctk.CTkLabel(info_frame, text=valor, font=("Arial", 12), text_color="white", wraplength=300, justify="left").grid(row=i, column=1, padx=15, pady=5, sticky="w")
+        
+        # Pergunta principal
+        ctk.CTkLabel(
+            frame,
+            text=msg_principal,
+            font=("Arial", 13, "bold"),
+            text_color="white",
+            wraplength=450,
+            justify="center"
+        ).pack(pady=(10, 5))
+        
+        ctk.CTkLabel(
+            frame,
+            text='\"A manutenção preventiva deste cliente está próxima. Você gostaria de enviar uma mensagem para lembrá-lo?\"',
+            font=("Arial", 12, "italic"),
+            text_color="#f1c40f",
+            wraplength=450,
+            justify="center"
+        ).pack(pady=(0, 15))
+        
+        # Botões
+        btn_frame = ctk.CTkFrame(frame, fg_color="transparent")
+        btn_frame.pack(fill="x", pady=(0, 10))
+        
+        def _preparar_mensagem():
+            try:
+                from core.os_service import _registrar_contato_manutencao
+                _registrar_contato_manutencao(os_id, f"Preparou mensagem de lembrete ({tipo_alerta})")
+            except Exception:
+                pass
+            win.destroy()
+            messagebox.showinfo(
+                "Mensagem Preparada",
+                f"A mensagem de lembrete para {cliente} foi preparada.\n\n"
+                f"Dados incluídos:\n"
+                f"• Cliente: {cliente}\n"
+                f"• O.S. Origem: #{os_id}\n"
+                f"• Equipamento: {equipamento}\n"
+                f"• Próxima Revisão: {proxima_revisao}\n\n"
+                f"O envio deve ser confirmado manualmente pelo WhatsApp.",
+                parent=self
+            )
+        
+        def _nao_enviar_agora():
+            try:
+                from core.os_service import _registrar_contato_manutencao
+                _registrar_contato_manutencao(os_id, f"Usuário optou por não enviar ({tipo_alerta})")
+            except Exception:
+                pass
+            win.destroy()
+        
+        def _abrir_historico_cliente():
+            win.destroy()
+            self.abrir_clientes_por_os(os_id)
+        
+        ctk.CTkButton(
+            btn_frame,
+            text="📱 Preparar Mensagem (WhatsApp)",
+            height=44,
+            font=("Arial", 12, "bold"),
+            fg_color=cor_botao,
+            hover_color=cor_botao,
+            command=_preparar_mensagem,
+        ).pack(fill="x", pady=(0, 8))
+        
+        ctk.CTkButton(
+            btn_frame,
+            text="👁️ Ver Histórico do Cliente",
+            height=44,
+            font=("Arial", 12, "bold"),
+            fg_color="#3b82f6",
+            hover_color="#2563eb",
+            command=_abrir_historico_cliente,
+        ).pack(fill="x", pady=(0, 8))
+        
+        ctk.CTkButton(
+            btn_frame,
+            text="⏭️ Não Enviar Agora",
+            height=40,
+            font=("Arial", 12, "bold"),
+            fg_color="#6b7280",
+            hover_color="#4b5563",
+            command=_nao_enviar_agora,
+        ).pack(fill="x")
+        
+        win.protocol("WM_DELETE_WINDOW", _nao_enviar_agora)
+
+    def abrir_clientes_por_os(self, os_id: int):
+        """Abre a tela de clientes com o cliente da O.S. selecionado."""
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT cliente FROM orcamentos_aguardo WHERE id = ?",
+                    (os_id,)
+                )
+                row = cursor.fetchone()
+                if row and row[0]:
+                    cliente_nome = row[0]
+                    self.abrir_clientes(nome_inicial=cliente_nome)
+        except Exception as e:
+            logger.warning("Falha ao abrir cliente por O.S. %s: %s", os_id, e)
+
     def _parse_data_br_flex(self, valor_data: str) -> datetime | None:
         txt = str(valor_data or "").strip()
         if not txt or txt.upper() == "VAZIO":
@@ -3287,9 +5207,15 @@ class FrmMenu(ctk.CTk):
             if provedor != "acbr":
                 return False, "Provedor fiscal diferente de ACBr"
 
-            monitor_path = str(params.get("acbr_monitor_path") or "").strip()
-            if not monitor_path or not os.path.isdir(monitor_path):
-                return False, "ACBrMonitor não configurado"
+            modo = str(params.get("acbr_modo") or "monitor").strip().lower()
+            if modo == "lib":
+                status_lib = verificar_status_motor_fiscal(cfg)
+                if not status_lib.get("ok"):
+                    return False, str(status_lib.get("mensagem") or "ACBrLibNFe não configurada")
+            else:
+                monitor_path = str(params.get("acbr_monitor_path") or "").strip()
+                if not monitor_path or not os.path.isdir(monitor_path):
+                    return False, "ACBrMonitor não configurado"
 
             cert_path = str(params.get("acbr_certificado_a1_path") or params.get("certificado_a1_path") or "").strip()
             if not cert_path or not os.path.exists(cert_path):
@@ -3395,10 +5321,19 @@ class FrmMenu(ctk.CTk):
                 """
                 SELECT COUNT(*)
                 FROM orcamentos_aguardo
-                WHERE UPPER(COALESCE(status,'')) = 'AGUARDANDO ORÇAMENTO'
+                WHERE UPPER(COALESCE(status,'')) IN ('ORÇAMENTO', 'AGUARDANDO ORÇAMENTO')
                 """
             )
             os_pendentes = int((cursor.fetchone() or [0])[0] or 0)
+
+            cursor.execute(
+                """
+                SELECT COUNT(*)
+                FROM orcamentos_aguardo
+                WHERE UPPER(COALESCE(status,'')) = 'REPROVADO'
+                """
+            )
+            os_reprovados = int((cursor.fetchone() or [0])[0] or 0)
 
             cursor.execute(
                 """
@@ -3436,6 +5371,7 @@ class FrmMenu(ctk.CTk):
             "pendentes": os_pendentes,
             "finalizados": os_finalizados,
             "aguardando_retirada": os_aguardando_retirada,
+            "reprovados": os_reprovados,
             "rejeitados_abandono_itens": rejeitados_abandono_itens,
             "rejeitados_abandono_tem_aviso1": rejeitados_abandono_tem_aviso1,
             "rejeitados_abandono_tem_aviso2": rejeitados_abandono_tem_aviso2,
@@ -3477,6 +5413,171 @@ class FrmMenu(ctk.CTk):
             "vendas_dia": vendas_dia,
             "estoque_es": f"{entradas_estoque}/{saidas_estoque}",
         }
+
+    def _obter_indicadores_abandono(self):
+        """Indicadores de abandono: ativos, finalizados e alertas 75/90 dias."""
+        try:
+            ativos = obter_acompanhamentos_ativos() or []
+            finalizados = obter_acompanhamentos_finalizados()
+
+            alerta_75 = []
+            alerta_90 = []
+            ativos_lista = []
+            for a in (ativos or []):
+                try:
+                    os_id = int(a.get("os_id") or 0)
+                    dias = float(calcular_dias_efetivos(os_id))
+                except Exception:
+                    dias = 0.0
+                    os_id = 0
+                item = {
+                    "os_id": os_id,
+                    "cliente": str(a.get("cliente") or "—"),
+                    "equipamento": str(a.get("equipamento") or "—"),
+                    "dias_efetivos": dias,
+                }
+                ativos_lista.append(item)
+                if dias >= MARCO_ALERTA_90:
+                    alerta_90.append(a)
+                elif dias >= MARCO_AVISO_75:
+                    alerta_75.append(a)
+
+            return {
+                "ativos": len(ativos or []),
+                "finalizados": len(finalizados or []),
+                "alerta_75": alerta_75,
+                "alerta_90": alerta_90,
+                "ativos_lista": ativos_lista,
+                "tem_alerta_75": len(alerta_75) > 0,
+                "tem_alerta_90": len(alerta_90) > 0,
+            }
+        except Exception as exc:
+            logger.info("Falha ao obter indicadores de abandono: %s", exc)
+            return {
+                "ativos": 0,
+                "finalizados": 0,
+                "alerta_75": [],
+                "alerta_90": [],
+                "ativos_lista": [],
+                "tem_alerta_75": False,
+                "tem_alerta_90": False,
+            }
+
+    def _obter_indicadores_manutencao(self):
+        """Obtém indicadores de manutenção preventiva para o dashboard."""
+        try:
+            from core.os_service import obter_manutencoes_proximas
+            proximas = obter_manutencoes_proximas(dias_limite=60)  # Próximos 60 dias
+            
+            # Separar por status
+            vencidas = [m for m in proximas if m["status"] == "vencida"]
+            urgentes = [m for m in proximas if m["status"] == "urgente"]  # <= 5 dias
+            avisos = [m for m in proximas if m["status"] == "aviso"]    # <= 15 dias
+            proximas_lista = [m for m in proximas if m["status"] == "proxima"]
+            
+            return {
+                "total": len(proximas),
+                "vencidas": vencidas,
+                "urgentes": urgentes,
+                "avisos": avisos,
+                "proximas": proximas_lista,
+                "todas": proximas,
+            }
+        except Exception as exc:
+            logger.info("Falha ao obter indicadores de manutenção preventiva: %s", exc)
+            return {
+                "total": 0,
+                "vencidas": [],
+                "urgentes": [],
+                "avisos": [],
+                "proximas": [],
+                "todas": [],
+            }
+
+    def _criar_painel_manutencao_preventiva(self, parent, manutencoes: list):
+        """Cria o painel de Próximas Manutenções no dashboard."""
+        if not manutencoes:
+            return
+        
+        # Título da seção
+        ctk.CTkLabel(
+            parent,
+            text="🔧 Próximas Manutenções",
+            font=("Arial", 16, "bold"),
+            text_color="orange",
+        ).pack(anchor="w", pady=(0, 8))
+        
+        # Container scrollável
+        container = ctk.CTkScrollableFrame(parent, fg_color="transparent", height=200)
+        container.pack(fill="x", expand=False)
+        
+        for mp in manutencoes[:10]:  # Limitar a 10 itens
+            dias = mp.get("dias_restantes", 0)
+            status = mp.get("status", "proxima")
+            
+            # Cor baseada no status
+            if status == "vencida":
+                cor_status = "#ef4444"
+                icone = "🔴"
+                label_status = "VENCIDA"
+            elif status == "urgente":
+                cor_status = "#f97316"
+                icone = "🟠"
+                label_status = f"URGENTE ({dias} dias)"
+            elif status == "aviso":
+                cor_status = "#f59e0b"
+                icone = "🟡"
+                label_status = f"AVISO ({dias} dias)"
+            else:
+                cor_status = "#3b82f6"
+                icone = "🔵"
+                label_status = f"PRÓXIMA ({dias} dias)"
+            
+            # Card da manutenção
+            card = ctk.CTkFrame(container, fg_color="#1f2a38", corner_radius=10)
+            card.pack(fill="x", pady=3, padx=2)
+            card.grid_columnconfigure(1, weight=1)
+            
+            # Cliente e status
+            ctk.CTkLabel(
+                card,
+                text=f"{icone} {mp.get('cliente', '—')}",
+                font=("Arial", 13, "bold"),
+                text_color="white",
+            ).grid(row=0, column=0, padx=15, pady=(10, 2), sticky="w")
+            
+            ctk.CTkLabel(
+                card,
+                text=label_status,
+                font=("Arial", 11, "bold"),
+                text_color=cor_status,
+            ).grid(row=0, column=2, padx=15, pady=(10, 2), sticky="e")
+            
+            # Detalhes
+            detalhes = f"O.S. #{mp.get('os_id', '—')}  |  {mp.get('equipamento', '—')}  |  Previsto: {mp.get('proxima_revisao', '—')}"
+            ctk.CTkLabel(
+                card,
+                text=detalhes,
+                font=("Arial", 10),
+                text_color="#9ca3af",
+                wraplength=500,
+                justify="left",
+            ).grid(row=1, column=0, columnspan=3, padx=15, pady=(0, 8), sticky="w")
+            
+            # Botão para abrir histórico do cliente
+            def _make_callback(os_id):
+                return lambda: self.abrir_clientes_por_os(os_id)
+            
+            ctk.CTkButton(
+                card,
+                text="Ver Histórico",
+                height=28,
+                width=100,
+                font=("Arial", 10, "bold"),
+                fg_color="#3b82f6",
+                hover_color="#2563eb",
+                command=_make_callback(mp.get("os_id", 0)),
+            ).grid(row=2, column=0, padx=15, pady=(0, 10), sticky="w")
 
     def _obter_movimentacao_estoque_pdv(self, cursor):
         """Lê movimentação de estoque da tabela do PDV; fallback para fluxo_caixa."""
@@ -3617,6 +5718,314 @@ class FrmMenu(ctk.CTk):
             justify="center",
         ).pack(pady=(2, 6), padx=6)
 
+    def _criar_card_abandono(self, parent, dados_abandono):
+        """Cria card de indicadores de abandono para o dashboard."""
+        ativos = dados_abandono.get("ativos", 0)
+        finalizados = dados_abandono.get("finalizados", 0)
+        tem_90 = dados_abandono.get("tem_alerta_90", False)
+        tem_75 = dados_abandono.get("tem_alerta_75", False)
+
+        if tem_90:
+            fg = "#2a1a1a"
+            bd = "#7f1d1d"
+            titulo_cor = "#fca5a5"
+            texto_cor = "#ef4444"
+        elif tem_75:
+            fg = "#2e2a16"
+            bd = "#9a6b00"
+            titulo_cor = "#fde68a"
+            texto_cor = "#facc15"
+        else:
+            fg = "#2a1a1a"
+            bd = "#5a2a2a"
+            titulo_cor = "#fca5a5"
+            texto_cor = "#e57373"
+
+        box = ctk.CTkFrame(parent, fg_color=fg, border_width=1, border_color=bd, corner_radius=10, cursor="hand2")
+        box.pack(side="left", fill="both", expand=True, padx=5, pady=3)
+
+        def _ao_clicar_abandono(event=None):
+            self._abrir_listagem_abandono_andamento()
+            return "break"
+
+        box.bind("<Button-1>", _ao_clicar_abandono)
+
+        ctk.CTkLabel(
+            box,
+            text=t("ui_abandono_ativo", default="Abandono Ativo"),
+            font=("Arial", 10, "bold"),
+            text_color=titulo_cor,
+            wraplength=180,
+            justify="center",
+        ).pack(pady=(6, 2), padx=6)
+
+        ctk.CTkLabel(
+            box,
+            text=f"{ativos} ativos | {finalizados} encerrados",
+            font=("Arial", 11, "bold"),
+            text_color=texto_cor,
+        ).pack(pady=(0, 6), padx=6)
+
+        if tem_90:
+            ctk.CTkLabel(
+                box,
+                text=t("ui_abandono_alerta_90", default="⚠ ALERTA 90+ DIAS"),
+                font=("Arial", 9, "bold"),
+                text_color="#ef4444",
+            ).pack(pady=(0, 2), padx=6)
+        elif tem_75:
+            ctk.CTkLabel(
+                box,
+                text=t("ui_abandono_alerta_75", default="⚠ ALERTA 75+ DIAS"),
+                font=("Arial", 9, "bold"),
+                text_color="#facc15",
+            ).pack(pady=(0, 2), padx=6)
+
+        for _w in box.winfo_children():
+            _w.bind("<Button-1>", _ao_clicar_abandono)
+
+    def _criar_card_orcamentos_reprovados(self, parent, count):
+        """Cria card amarelo de Orçamentos Reprovados."""
+        box = ctk.CTkFrame(parent, fg_color="#2e2a16", border_width=1, border_color="#9a6b00", corner_radius=10, cursor="hand2")
+        box.pack(side="left", fill="both", expand=False, padx=5, pady=3)
+
+        def _ao_clicar_reprovados(event=None):
+            self._abrir_listagem_orcamentos_reprovados()
+            return "break"
+
+        box.bind("<Button-1>", _ao_clicar_reprovados)
+
+        ctk.CTkLabel(
+            box,
+            text=t("ui_orcamentos_reprovados", default="ORÇAMENTOS REPROVADOS"),
+            font=("Arial", 10, "bold"),
+            text_color="#fde68a",
+            wraplength=180,
+            justify="center",
+        ).pack(pady=(6, 2), padx=6)
+
+        ctk.CTkLabel(
+            box,
+            text=str(count),
+            font=("Arial", 14, "bold"),
+            text_color="#facc15",
+        ).pack(pady=(0, 6), padx=6)
+
+        for _w in box.winfo_children():
+            _w.bind("<Button-1>", _ao_clicar_reprovados)
+
+    def _abrir_listagem_orcamentos_reprovados(self):
+        """Abre janela com lista de orçamentos reprovados."""
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT id, COALESCE(data,''), COALESCE(cliente,''), COALESCE(equipamento,''),
+                           COALESCE(valor_total,0)
+                    FROM orcamentos_aguardo
+                    WHERE UPPER(COALESCE(status,'')) = 'REPROVADO'
+                    ORDER BY id DESC
+                    """
+                )
+                rows = cursor.fetchall()
+        except Exception as exc:
+            messagebox.showerror(
+                t("msg_titulo_erro", default="Erro"),
+                f"Não foi possível listar orçamentos reprovados: {exc}",
+                parent=self,
+            )
+            return
+
+        pop = ctk.CTkToplevel(self)
+        pop.title("Orçamentos Reprovados")
+        pop.geometry("700x400")
+        pop.configure(fg_color="#0f1720")
+        pop.grab_set()
+        pop.focus_force()
+
+        ctk.CTkLabel(
+            pop,
+            text=t("ui_orcamentos_reprovados", default="Orçamentos Reprovados"),
+            font=("Arial", 16, "bold"),
+            text_color="#facc15",
+        ).pack(pady=(14, 10))
+
+        container = ctk.CTkFrame(pop, fg_color="#0f1720")
+        container.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+
+        cols = ("ID", "Data", "Cliente", "Equipamento", "Valor")
+        tree = ttk.Treeview(container, columns=cols, show="headings", height=12)
+        widths = {"ID": 60, "Data": 100, "Cliente": 200, "Equipamento": 200, "Valor": 100}
+        for c in cols:
+            tree.heading(c, text=c)
+            tree.column(c, width=widths.get(c, 100), anchor="w")
+        tree.pack(fill="both", expand=True, padx=4, pady=4)
+
+        for row in rows:
+            os_id, data, cliente, equipamento, valor = row
+            tree.insert("", "end", values=(
+                os_id, data or "-", cliente or "-", equipamento or "-",
+                f"R$ {float(valor or 0):.2f}",
+            ))
+
+        def _ao_duplo_clique(event):
+            sel = tree.selection()
+            if not sel:
+                return
+            item = tree.item(sel[0])
+            try:
+                os_id = int(item["values"][0])
+            except Exception:
+                return
+            self._abrir_os_por_id_dashboard(os_id)
+
+        tree.bind("<Double-1>", _ao_duplo_clique)
+
+        ctk.CTkButton(pop, text=t("ui_fechar_1"), width=140, fg_color="#7f8c8d", command=pop.destroy).pack(pady=(0, 12))
+
+    def _abrir_listagem_abandono_andamento(self):
+        """Abre janela de índice de O.S. em acompanhamento de abandono.
+
+        Lista os registros ativos (sem encerramento administrativo),
+        ordenados do mais próximo dos 180 dias efetivos para o mais distante,
+        com classificação visual por urgência.
+        """
+        try:
+            ativos = obter_acompanhamentos_ativos() or []
+        except Exception as exc:
+            messagebox.showerror(
+                t("msg_titulo_erro", default="Erro"),
+                f"Não foi possível listar abandonos em andamento: {exc}",
+                parent=self,
+            )
+            return
+
+        enriquecidos = []
+        for item in ativos:
+            os_id = int(item.get("os_id") or 0)
+            try:
+                dias = float(calcular_dias_efetivos(os_id))
+            except Exception:
+                dias = 0.0
+            enriquecidos.append({
+                **item,
+                "dias_efetivos": dias,
+                "dias_faltando_180": max(0, 180 - dias),
+                "atingiu_180": dias >= 180,
+            })
+
+        enriquecidos.sort(key=lambda x: x["dias_faltando_180"])
+
+        pop = ctk.CTkToplevel(self)
+        pop.title(t("janela_abandono_titulo", default="Acompanhamentos de Abandono em Andamento"))
+        pop.geometry("980x560")
+        pop.lift()
+        pop.focus_force()
+        pop.grab_set()
+        pop.configure(fg_color="#161b22")
+
+        ctk.CTkLabel(
+            pop,
+            text=t("msg_lista_abandono_ativo", default="Acompanhamentos de abandono em andamento:"),
+            font=("Arial", 13, "bold"),
+            text_color="#ecf0f1",
+        ).pack(pady=(15, 10), padx=20)
+
+        if not enriquecidos:
+            ctk.CTkLabel(
+                pop,
+                text=t("msg_sem_abandono_ativo", default="Não há acompanhamentos de abandono em andamento."),
+                font=("Arial", 12),
+                text_color="#bfdbfe",
+            ).pack(expand=True)
+            ctk.CTkButton(
+                pop,
+                text=t("btn_fechar", default="Fechar"),
+                fg_color="#c0392b",
+                hover_color="#e74c3c",
+                command=pop.destroy,
+                width=120,
+            ).pack(pady=(0, 15))
+            return
+
+        def _abrir_os_selecionada(event=None):
+            sel = tree.selection()
+            if not sel:
+                return
+            valores = tree.item(sel[0], "values")
+            if not valores:
+                return
+            try:
+                os_id_sel = int(valores[1])
+            except Exception:
+                return
+            pop.destroy()
+            self.abrir_abandono(os_id_inicial=os_id_sel)
+
+        f_tab = ctk.CTkFrame(pop, fg_color="#1f2a38")
+        f_tab.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+
+        colunas = ("cliente", "os_id", "dias_efetivos", "faltam_180", "classificacao")
+        tree = ttk.Treeview(f_tab, columns=colunas, show="headings", height=14)
+        tree.heading("cliente", text=t("label_cliente", default="Cliente"))
+        tree.column("cliente", width=240)
+        tree.heading("os_id", text=t("label_numero_os", default="Número O.S."))
+        tree.column("os_id", width=90, anchor="center")
+        tree.heading("dias_efetivos", text="Dias Efetivos")
+        tree.column("dias_efetivos", width=95, anchor="center")
+        tree.heading("faltam_180", text="Faltam p/ 180")
+        tree.column("faltam_180", width=90, anchor="center")
+        tree.heading("classificacao", text="Classificação de Urgência")
+        tree.column("classificacao", width=140, anchor="center")
+        tree.pack(side="left", fill="both", expand=True)
+
+        for it in enriquecidos:
+            d = it["dias_efetivos"]
+            if d >= 180:
+                cls = "Prazo atingido"
+                cor = "#7f1d1d"
+            elif d >= 150:
+                cls = "Urgência"
+                cor = "#ef4444"
+            elif d >= 120:
+                cls = "Alerta"
+                cor = "#fb923c"
+            elif d >= 90:
+                cls = "Atenção"
+                cor = "#facc15"
+            else:
+                cls = "Inicial"
+                cor = "#94a3b8"
+            tree.insert(
+                "", "end",
+                values=(
+                    str(it.get("cliente") or "—"),
+                    it["os_id"],
+                    f"{d:.1f}",
+                    int(it["dias_faltando_180"]),
+                    cls,
+                ),
+                tags=(cls,),
+            )
+            tree.tag_configure(cls, foreground=cor)
+
+        scrol = ttk.Scrollbar(f_tab, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrol.set)
+        scrol.pack(side="right", fill="y")
+
+        tree.bind("<Double-1>", _abrir_os_selecionada)
+        tree.bind("<Return>", _abrir_os_selecionada)
+
+        ctk.CTkButton(
+            pop,
+            text=t("btn_fechar", default="Fechar"),
+            fg_color="#c0392b",
+            hover_color="#e74c3c",
+            command=pop.destroy,
+            width=120,
+        ).pack(pady=(0, 15))
+
     def _criar_linha_cards(self, parent, cards):
         linha = ctk.CTkFrame(parent, fg_color="transparent")
         linha.pack(fill="x", pady=(0, 2))
@@ -3637,6 +6046,17 @@ class FrmMenu(ctk.CTk):
         corpo = ctk.CTkFrame(bloco, fg_color="#121a24")
         corpo.pack(fill="both", expand=True, padx=8, pady=(0, 6))
         corpo.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        corpo.grid_rowconfigure(0, weight=1)
+        corpo.grid_rowconfigure(1, weight=0)
+        corpo.grid_rowconfigure(2, weight=1)
+
+        for _linha in (0, 2):
+            ctk.CTkFrame(corpo, fg_color="#121a24").grid(
+                row=_linha,
+                column=0,
+                columnspan=4,
+                sticky="nsew",
+            )
 
         def _linha_item(item):
             if len(item) < 3:
@@ -3654,12 +6074,19 @@ class FrmMenu(ctk.CTk):
             ("FINALIZADOS", "#27ae60", status_finalizados),
         ]
 
+        def _limitar_altura_lista(lista, altura=150):
+            parent_frame = getattr(lista, "_parent_frame", None)
+            if parent_frame is None:
+                return
+            parent_frame.configure(height=altura)
+            parent_frame.grid_propagate(False)
+
         for col, (titulo, cor, dados) in enumerate(cards):
             card = ctk.CTkFrame(corpo, fg_color="#1a2230", border_width=2, border_color=cor, corner_radius=12)
-            card.grid(row=0, column=col, sticky="nsew", padx=4, pady=2)
-            ctk.CTkLabel(card, text=f"{titulo} ({len(dados)})", font=("Arial", 11, "bold"), text_color=cor).pack(anchor="w", padx=8, pady=(6, 3))
-            lista = ctk.CTkScrollableFrame(card, height=96, fg_color="#0f1720")
-            lista.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+            card.grid(row=1, column=col, sticky="nsew", padx=4, pady=2)
+            ctk.CTkLabel(card, text=f"{titulo} ({len(dados)})", font=("Arial", 11, "bold"), text_color=cor).pack(anchor="w", padx=8, pady=(5, 2))
+            lista = ctk.CTkScrollableFrame(card, height=150, fg_color="#0f1720")
+            lista.pack(fill="both", expand=True, padx=6, pady=(0, 4))
 
             if not dados:
                 ctk.CTkLabel(
@@ -3669,6 +6096,7 @@ class FrmMenu(ctk.CTk):
                     font=("Arial", 9),
                     anchor="w",
                 ).pack(fill="x", padx=6, pady=6)
+                _limitar_altura_lista(lista)
                 continue
 
             for item in dados:
@@ -3691,7 +6119,526 @@ class FrmMenu(ctk.CTk):
                     text_color="#e5e7eb",
                     font=("Arial", 9),
                     command=lambda oid=os_id: self._abrir_os_por_id_dashboard(oid),
-                ).pack(fill="x", padx=4, pady=3)
+                ).pack(fill="x", padx=4, pady=2)
+
+            _limitar_altura_lista(lista)
+
+    def _obter_envios_rastreio_recentes(self, limite=50):
+        """Envios com rastreio do provedor do cliente, com nome do cliente.
+
+        Apenas ``PROVEDORES_CLIENTE`` (SuperFrete) é consultado; Melhor Envio
+        permanece interno e não é apresentado. A consulta é tolerante a falhas.
+        """
+        try:
+            from core.logistica.frete import PROVEDORES_CLIENTE
+
+            provedores = tuple(
+                str(p).strip().lower()
+                for p in (PROVEDORES_CLIENTE or ("superfrete",))
+                if str(p or "").strip()
+            )
+        except Exception:
+            provedores = ("superfrete",)
+        if not provedores:
+            provedores = ("superfrete",)
+
+        placeholders = ", ".join("?" for _ in provedores)
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"""
+                    SELECT id, os_id, provider, transportadora, servico,
+                           codigo_rastreio, provider_shipment_id, status_envio,
+                           data_envio, previsao_entrega, tracking_url,
+                           contratado_em, valor_frete, destinatario_json
+                    FROM envios
+                    WHERE LOWER(TRIM(COALESCE(provider, ''))) IN ({placeholders})
+                      AND COALESCE(
+                          NULLIF(TRIM(codigo_rastreio), ''),
+                          TRIM(COALESCE(provider_shipment_id, '')),
+                          ''
+                      ) <> ''
+                    ORDER BY COALESCE(NULLIF(data_envio, ''), criado_em) DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (*provedores, int(limite) * 3),
+                )
+                colunas = [desc[0] for desc in cursor.description]
+                envios = [dict(zip(colunas, row)) for row in cursor.fetchall()]
+
+            unicos = {}
+            for envio in envios:
+                chave = (
+                    str(envio.get("provider") or "").lower(),
+                    self._codigo_rastreio_envio(envio).lower(),
+                )
+                if chave not in unicos:
+                    unicos[chave] = envio
+            lista = list(unicos.values())[: int(limite)]
+
+            nomes_os = {}
+            os_ids = {int(e["os_id"]) for e in lista if e.get("os_id")}
+            if os_ids:
+                placeholders_os = ", ".join("?" for _ in os_ids)
+                with get_db_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        f"SELECT id_os, cliente_nome FROM ordens_servico "
+                        f"WHERE id_os IN ({placeholders_os})",
+                        tuple(os_ids),
+                    )
+                    nomes_os = {
+                        int(r[0]): r[1]
+                        for r in cursor.fetchall()
+                        if r[0] is not None
+                    }
+            for envio in lista:
+                envio["_codigo"] = self._codigo_rastreio_envio(envio)
+                envio["_cliente"] = self._cliente_do_envio(envio, nomes_os)
+            return lista
+        except Exception as exc:
+            logger.info("Falha ao obter envios em rastreio para o dashboard: %s", exc)
+            return []
+
+    @staticmethod
+    def _codigo_rastreio_envio(envio):
+        codigo = str(envio.get("codigo_rastreio") or "").strip()
+        if codigo:
+            return codigo
+        return str(envio.get("provider_shipment_id") or "").strip()
+
+    @staticmethod
+    def _cliente_do_envio(envio, nomes_os=None):
+        nome = ""
+        try:
+            dest = json.loads(envio.get("destinatario_json") or "{}")
+            if isinstance(dest, dict):
+                for chave in (
+                    "nome", "name", "cliente", "customer",
+                    "razaoSocial", "razao_social",
+                ):
+                    valor = dest.get(chave)
+                    if valor:
+                        nome = str(valor).strip()
+                        break
+        except Exception:
+            nome = ""
+        if not nome and nomes_os and envio.get("os_id"):
+            try:
+                nome = str(nomes_os.get(int(envio["os_id"])) or "")
+            except Exception:
+                nome = ""
+        return nome or "—"
+
+    def _obter_detalhe_rastreio(self, envio_id):
+        try:
+            from core.logistica.repository import obter_envio, listar_eventos_envio
+
+            envio = obter_envio(envio_id)
+            if not envio:
+                return None
+            eventos = listar_eventos_envio(envio_id)
+        except Exception as exc:
+            logger.info("Falha ao obter detalhe de rastreio %s: %s", envio_id, exc)
+            return None
+
+        os_info = None
+        os_id = envio.get("os_id")
+        if os_id:
+            try:
+                with get_db_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        "SELECT * FROM ordens_servico WHERE id_os = ?",
+                        (int(os_id),),
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        colunas = [d[0] for d in cursor.description]
+                        os_info = dict(zip(colunas, row))
+            except Exception as exc:
+                logger.info("Falha ao obter OS %s: %s", os_id, exc)
+        return {"envio": envio, "eventos": eventos, "os": os_info}
+
+    def _abrir_url_rastreio(self, url):
+        try:
+            import webbrowser
+
+            webbrowser.open(str(url))
+        except Exception as exc:
+            logger.info("Falha ao abrir link de rastreio %s: %s", url, exc)
+
+    def _texto_evento_rastreio(self, evento):
+        status = str(evento.get("status") or "").strip()
+        recebido = str(evento.get("recebido_em") or "").strip()
+        payload = {}
+        try:
+            carregado = json.loads(evento.get("payload_json") or "{}")
+            if isinstance(carregado, dict):
+                payload = carregado
+        except Exception:
+            payload = {}
+
+        def _primeiro(dicionado, chaves):
+            for chave in chaves:
+                valor = dicionado.get(chave)
+                if valor not in (None, ""):
+                    return str(valor)
+            return ""
+
+        quando = _primeiro(
+            payload,
+            ("datetime", "date_time", "date", "timestamp", "created_at", "data", "horario", "time"),
+        ) or recebido
+        local = _primeiro(
+            payload,
+            ("location", "localidade", "city", "cidade", "uf", "estado", "address", "endereco"),
+        )
+        descricao = _primeiro(payload, ("description", "descricao", "event_description"))
+        if not local:
+            data_obj = payload.get("data")
+            if isinstance(data_obj, dict):
+                local = _primeiro(
+                    data_obj,
+                    ("location", "localidade", "city", "cidade", "uf", "estado"),
+                )
+                descricao = descricao or _primeiro(data_obj, ("description", "descricao"))
+        partes = []
+        if status:
+            partes.append(status)
+        if quando:
+            partes.append(quando)
+        if local:
+            partes.append(local)
+        if descricao:
+            partes.append(descricao)
+        if not partes:
+            partes.append(t("ui_dashboard_rastreio_sem_dados", default="Sem dados informados."))
+        return "  ·  ".join(partes)
+
+    def _abrir_detalhe_rastreio(self, envio):
+        try:
+            envio_id = int(envio.get("id"))
+        except (TypeError, ValueError):
+            return
+        dados = self._obter_detalhe_rastreio(envio_id)
+        if not dados:
+            return
+        self._mostrar_detalhe_rastreio_modal(dados)
+
+    def _mostrar_detalhe_rastreio_modal(self, dados):
+        envio = dados["envio"]
+        eventos = dados.get("eventos") or []
+        os_info = dados.get("os")
+
+        topo = ctk.CTkToplevel(self)
+        topo.title(t("ui_dashboard_rastreio_detalhe", default="Detalhes do envio"))
+        topo.geometry("660x680")
+        topo.transient(self)
+        try:
+            topo.grab_set()
+        except Exception:
+            pass
+        topo.resizable(False, False)
+
+        corpo = ctk.CTkScrollableFrame(topo, fg_color="#121a24")
+        corpo.pack(fill="both", expand=True, padx=10, pady=10)
+
+        codigo = self._codigo_rastreio_envio(envio)
+        ctk.CTkLabel(
+            corpo,
+            text=(
+                f"{t('ui_dashboard_rastreio_detalhe', default='Detalhes do envio')}"
+                f"  ·  {codigo}"
+            ),
+            font=("Arial", 14, "bold"),
+            text_color="#f5f6fa",
+        ).pack(anchor="w", pady=(0, 6))
+
+        status_raw = envio.get("status_envio")
+        cor, chave_status = _classificacao_status_rastreio(status_raw)
+        status_label = t(chave_status, default=str(status_raw or "—"))
+        ctk.CTkLabel(
+            corpo,
+            text=f"● {status_label}",
+            font=("Arial", 12, "bold"),
+            text_color=_CORES_STATUS_RASTREIO[cor],
+            anchor="w",
+        ).pack(anchor="w", pady=(0, 8))
+
+        def _linha(titulo, valor):
+            linha = ctk.CTkFrame(corpo, fg_color="transparent")
+            linha.pack(fill="x", pady=1)
+            ctk.CTkLabel(
+                linha,
+                text=titulo,
+                font=("Arial", 9, "bold"),
+                text_color="#93c5fd",
+                width=170,
+                anchor="w",
+            ).pack(side="left")
+            ctk.CTkLabel(
+                linha,
+                text=str(valor),
+                font=("Arial", 9),
+                text_color="#e5e7eb",
+                anchor="w",
+                justify="left",
+                wraplength=430,
+            ).pack(side="left", padx=(6, 0))
+
+        _linha(
+            t("ui_dashboard_rastreio_codigo", default="Código de rastreio"),
+            codigo or t("ui_dashboard_rastreio_sem_codigo", default="Sem código de rastreio"),
+        )
+        _linha(
+            t("ui_dashboard_rastreio_provedor", default="Provedor"),
+            str(envio.get("transportadora") or "—") or "—",
+        )
+        _linha(
+            t("ui_dashboard_rastreio_servico", default="Serviço"),
+            envio.get("servico") or "—",
+        )
+        _linha(t("ui_dashboard_rastreio_status", default="Status"), status_label)
+        _linha(
+            t("ui_dashboard_rastreio_previsao", default="Previsão de entrega"),
+            envio.get("previsao_entrega") or "—",
+        )
+        _linha(
+            t("ui_dashboard_rastreio_data_envio", default="Data do envio"),
+            envio.get("data_envio") or "—",
+        )
+        _linha(
+            t("ui_dashboard_rastreio_contratado", default="Contratado em"),
+            envio.get("contratado_em") or "—",
+        )
+        frete = envio.get("valor_frete")
+        try:
+            frete_texto = self._formatar_moeda(frete) if frete not in (None, "") else "—"
+        except Exception:
+            frete_texto = "—"
+        _linha(t("ui_dashboard_rastreio_frete", default="Frete"), frete_texto)
+
+        source_type = str(envio.get("source_type") or "").upper()
+        if source_type == "PDV":
+            origem = t("ui_dashboard_rastreio_pdv", default="Venda PDV")
+        elif source_type == "OS":
+            origem = t("ui_dashboard_rastreio_os", default="Ordem de Serviço")
+        else:
+            origem = "—"
+        _linha(t("ui_dashboard_rastreio_origem", default="Origem"), origem)
+
+        if os_info:
+            ctk.CTkLabel(
+                corpo,
+                text=t("ui_dashboard_rastreio_os", default="Ordem de Serviço"),
+                font=("Arial", 10, "bold"),
+                text_color="#f5f6fa",
+            ).pack(anchor="w", pady=(8, 2))
+            _linha(
+                t("ui_dashboard_rastreio_numero_os", default="O.S."),
+                os_info.get("id_os") or "—",
+            )
+            _linha(
+                t("ui_dashboard_rastreio_cliente", default="Cliente"),
+                os_info.get("cliente_nome") or "—",
+            )
+            _linha(
+                t("ui_dashboard_rastreio_equipamento", default="Equipamento"),
+                os_info.get("equipamento") or "—",
+            )
+            _linha(
+                t("ui_dashboard_rastreio_modelo", default="Modelo"),
+                os_info.get("modelo") or "—",
+            )
+            _linha(
+                t("ui_dashboard_rastreio_defeito", default="Defeito"),
+                os_info.get("defeito") or "—",
+            )
+            _linha(
+                t("ui_dashboard_rastreio_status_os", default="Status O.S."),
+                os_info.get("status") or "—",
+            )
+            _linha(
+                t("ui_dashboard_rastreio_abertura", default="Abertura"),
+                os_info.get("data_abertura") or "—",
+            )
+        else:
+            dest = {}
+            try:
+                carregado = json.loads(envio.get("destinatario_json") or "{}")
+                if isinstance(carregado, dict):
+                    dest = carregado
+            except Exception:
+                dest = {}
+            ctk.CTkLabel(
+                corpo,
+                text=t("ui_dashboard_rastreio_pdv", default="Venda PDV"),
+                font=("Arial", 10, "bold"),
+                text_color="#f5f6fa",
+            ).pack(anchor="w", pady=(8, 2))
+            _linha(
+                t("ui_dashboard_rastreio_cliente", default="Cliente"),
+                self._cliente_do_envio(envio),
+            )
+            _linha(
+                t("ui_dashboard_rastreio_telefone", default="Telefone"),
+                dest.get("telefone") or "—",
+            )
+
+        tracking_url = str(envio.get("tracking_url") or "").strip()
+        if tracking_url:
+            ctk.CTkButton(
+                corpo,
+                text=t("ui_dashboard_rastreio_abrir", default="Abrir rastreio"),
+                height=28,
+                fg_color="#1d4ed8",
+                hover_color="#2563eb",
+                text_color="#ffffff",
+                font=("Arial", 10, "bold"),
+                command=lambda url=tracking_url: self._abrir_url_rastreio(url),
+            ).pack(fill="x", pady=(8, 4))
+
+        ctk.CTkLabel(
+            corpo,
+            text=t("ui_dashboard_rastreio_historico", default="Histórico de eventos"),
+            font=("Arial", 11, "bold"),
+            text_color="#f5f6fa",
+        ).pack(anchor="w", pady=(10, 4))
+
+        if not eventos:
+            ctk.CTkLabel(
+                corpo,
+                text=t("ui_dashboard_rastreio_sem_historico", default="Histórico de eventos não disponível."),
+                font=("Arial", 9),
+                text_color="#9ca3af",
+                anchor="w",
+                justify="left",
+                wraplength=580,
+            ).pack(anchor="w", pady=(0, 6))
+        else:
+            for indice, evento in enumerate(eventos):
+                mais_recente = indice == len(eventos) - 1
+                fundo = "#1e3a5f" if mais_recente else "#1a2230"
+                caixa = ctk.CTkFrame(corpo, fg_color=fundo, corner_radius=8)
+                caixa.pack(fill="x", pady=3)
+                if mais_recente:
+                    ctk.CTkLabel(
+                        caixa,
+                        text=(
+                            "● "
+                            + t(
+                                "ui_dashboard_rastreio_evento_recente",
+                                default="Evento mais recente",
+                            )
+                        ),
+                        font=("Arial", 8, "bold"),
+                        text_color="#93c5fd",
+                        anchor="w",
+                    ).pack(anchor="w", padx=8, pady=(6, 0))
+                ctk.CTkLabel(
+                    caixa,
+                    text=self._texto_evento_rastreio(evento),
+                    font=("Arial", 9),
+                    text_color="#e5e7eb",
+                    anchor="w",
+                    justify="left",
+                    wraplength=580,
+                ).pack(anchor="w", padx=8, pady=(0, 6))
+
+        ctk.CTkButton(
+            corpo,
+            text=t("ui_dashboard_rastreio_fechar", default="Fechar"),
+            height=28,
+            fg_color="#374151",
+            hover_color="#4b5563",
+            text_color="#e5e7eb",
+            font=("Arial", 10, "bold"),
+            command=topo.destroy,
+        ).pack(fill="x", pady=(10, 0))
+
+    def _resumo_compacto_envio(self, envio):
+        """Resumo compacto do envio: código, cliente, status e cor da lista."""
+        codigo = envio.get("_codigo") or self._codigo_rastreio_envio(envio)
+        cliente = envio.get("_cliente") or self._cliente_do_envio(envio)
+        cor, chave_status = _classificacao_status_rastreio(envio.get("status_envio"))
+        status_label = t(chave_status, default=str(envio.get("status_envio") or "—"))
+        return codigo, cliente, status_label, cor
+
+    def _criar_painel_logistica_dashboard(self, parent):
+        """Painel compacto de rastreamento (FRS LOGÍSTICA) no dashboard.
+
+        A lista exibe apenas código de rastreio, nome do cliente e status
+        (cor + texto curto). Clique abre o detalhamento com histórico real.
+        Melhor Envio não é apresentado: apenas PROVEDORES_CLIENTE.
+        """
+        bloco = ctk.CTkFrame(parent, fg_color="#121a24", corner_radius=12)
+        bloco.pack(fill="both", expand=True, pady=(0, 0))
+
+        ctk.CTkLabel(
+            bloco,
+            text=t("ui_dashboard_frs_logistica", default="FRS LOGÍSTICA"),
+            font=("Arial", 14, "bold"),
+            text_color="#f5f6fa",
+        ).pack(anchor="w", padx=10, pady=(0, 0))
+
+        ctk.CTkLabel(
+            bloco,
+            text=t("ui_dashboard_rastreio_ultimos", default="Últimos envios com rastreio"),
+            font=("Arial", 9),
+            text_color="#9ca3af",
+        ).pack(anchor="w", padx=10, pady=(0, 6))
+
+        lista = ctk.CTkScrollableFrame(bloco, fg_color="#0f1720")
+        lista.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        envios = self._obter_envios_rastreio_recentes(50)
+        if not envios:
+            ctk.CTkLabel(
+                lista,
+                text=t("ui_dashboard_rastreio_vazio", default="Nenhum envio com rastreio no momento."),
+                font=("Arial", 9),
+                text_color="#9ca3af",
+                anchor="w",
+                justify="left",
+                wraplength=320,
+            ).pack(fill="x", padx=8, pady=8)
+            return
+
+        for envio in envios:
+            codigo, cliente, status_label, cor = self._resumo_compacto_envio(envio)
+
+            item = ctk.CTkFrame(lista, fg_color="#1a2230", corner_radius=8)
+            item.pack(fill="x", padx=4, pady=3)
+
+            ctk.CTkFrame(
+                item,
+                width=6,
+                fg_color=_CORES_STATUS_RASTREIO[cor],
+                corner_radius=0,
+            ).pack(side="left", fill="y")
+
+            ctk.CTkButton(
+                item,
+                text=f"{codigo}   ·   {cliente}",
+                anchor="w",
+                height=30,
+                fg_color="#1f2937",
+                hover_color="#334155",
+                text_color="#e5e7eb",
+                font=("Arial", 9),
+                command=lambda e=envio: self._abrir_detalhe_rastreio(e),
+            ).pack(side="left", fill="x", expand=True, padx=6, pady=4)
+
+            ctk.CTkLabel(
+                item,
+                text=f"● {status_label}",
+                font=("Arial", 9, "bold"),
+                text_color=_CORES_STATUS_RASTREIO[cor],
+                anchor="e",
+                width=120,
+            ).pack(side="right", padx=6)
 
     def _criar_dashboard_modular(self):
         if self.dashboard_content is None or not self.dashboard_content.winfo_exists():
@@ -3731,12 +6678,7 @@ class FrmMenu(ctk.CTk):
         ).pack(anchor="w", pady=(0, 10))
 
         # Sem seletor/manual: o dashboard abre pronto pelo perfil do usuário.
-        if self.role == "OFICINA":
-            mode = "OFICINA"
-        elif self.role == "VENDEDOR":
-            mode = "PDV"
-        else:
-            mode = "COMPLETO"
+        mode = _modo_dashboard(self.role)
 
         try:
             oficina = self._obter_indicadores_oficina() if tem_oficina else {
@@ -3748,15 +6690,42 @@ class FrmMenu(ctk.CTk):
                 "rejeitados_abandono_itens": [],
                 "rejeitados_abandono_tem_aviso1": False,
                 "rejeitados_abandono_tem_aviso2": False,
+                "abandono_ativos": 0,
+                "abandono_finalizados": 0,
+                "abandono_tem_alerta_75": False,
+                "abandono_tem_alerta_90": False,
             }
+            abandono = self._obter_indicadores_abandono() if tem_oficina else {
+                "ativos": 0,
+                "finalizados": 0,
+                "tem_alerta_75": False,
+                "tem_alerta_90": False,
+            }
+            oficina["abandono_ativos"] = abandono.get("ativos", 0)
+            oficina["abandono_finalizados"] = abandono.get("finalizados", 0)
+            oficina["abandono_tem_alerta_75"] = abandono.get("tem_alerta_75", False)
+            oficina["abandono_tem_alerta_90"] = abandono.get("tem_alerta_90", False)
         except Exception as exc_indicadores:
             logger.info("Dashboard: falha ao obter indicadores da oficina: %s", exc_indicadores)
-            oficina = {}
+            oficina = {
+                "bancada": 0,
+                "receber": 0.0,
+                "pendentes": 0,
+                "finalizados": 0,
+                "aguardando_retirada": 0,
+                "rejeitados_abandono_itens": [],
+                "rejeitados_abandono_tem_aviso1": False,
+                "rejeitados_abandono_tem_aviso2": False,
+                "abandono_ativos": 0,
+                "abandono_finalizados": 0,
+                "abandono_tem_alerta_75": False,
+                "abandono_tem_alerta_90": False,
+            }
         try:
             pdv = self._obter_indicadores_pdv() if tem_pdv else {"volume_vendas": 0.0, "vendas_dia": 0.0, "estoque_es": "0/0"}
         except Exception as exc_indicadores_pdv:
             logger.info("Dashboard: falha ao obter indicadores do PDV: %s", exc_indicadores_pdv)
-            pdv = {}
+            pdv = {"volume_vendas": 0.0, "vendas_dia": 0.0, "estoque_es": "0/0"}
 
         # Fallback de segurança: se qualquer indicador falhar, o dashboard
         # continua sendo montado (com zeros) em vez de ficar em branco.
@@ -3768,56 +6737,25 @@ class FrmMenu(ctk.CTk):
                 "pendentes": 0,
                 "finalizados": 0,
                 "aguardando_retirada": 0,
+                "reprovados": 0,
                 "rejeitados_abandono_itens": [],
                 "rejeitados_abandono_tem_aviso1": False,
                 "rejeitados_abandono_tem_aviso2": False,
+                "abandono_ativos": 0,
+                "abandono_finalizados": 0,
+                "abandono_tem_alerta_75": False,
+                "abandono_tem_alerta_90": False,
             }
         if not isinstance(pdv, dict) or not pdv:
             logger.info("Dashboard: indicadores do PDV indisponíveis; usando valores padrão.")
             pdv = {"volume_vendas": 0.0, "vendas_dia": 0.0, "estoque_es": "0/0"}
 
         if mode == "OFICINA":
-            self._criar_linha_cards(
-                parent_dash,
-                [
-                    ("OS na Bancada", oficina["bancada"]),
-                    ("Total a Receber Oficina", self._formatar_moeda(oficina["receber"])),
-                    ("Pendentes", oficina["pendentes"]),
-                ],
-            )
-            linha_oficina_2 = ctk.CTkFrame(parent_dash, fg_color="transparent")
-            linha_oficina_2.pack(fill="x", pady=(0, 2))
-            self._criar_card_dashboard(linha_oficina_2, "Finalizados", oficina["finalizados"])
-            self._criar_card_rejeitados_abandono(
-                linha_oficina_2,
-                oficina["rejeitados_abandono_itens"],
-                oficina["rejeitados_abandono_tem_aviso1"],
-                oficina["rejeitados_abandono_tem_aviso2"],
-            )
-        elif mode == "PDV":
-            self._criar_linha_cards(
-                parent_dash,
-                [
-                    ("Volume de Vendas", self._formatar_moeda(pdv["volume_vendas"])),
-                    ("Entradas/Saídas de Estoque", pdv["estoque_es"]),
-                    ("Vendas do Dia", self._formatar_moeda(pdv["vendas_dia"])),
-                ],
-            )
-        else: # COMPLETO (ADMIN)
-            topo = ctk.CTkFrame(parent_dash, fg_color="transparent")
-            topo.pack(fill="x", pady=(0, 8))
-            self._criar_card_dashboard(
-                topo,
-                "Consolidado - Total a Receber + Vendas",
-                self._formatar_moeda(oficina["receber"] + pdv["vendas_dia"]),
-            )
-
             split = ctk.CTkFrame(parent_dash, fg_color="transparent")
             split.pack(fill="both", expand=True)
 
             col_oficina = ctk.CTkFrame(split, fg_color="transparent")
-            col_oficina.pack(side="left", fill="both", expand=True, padx=(0, 6))
-            ctk.CTkLabel(col_oficina, text=t("ui_oficina"), font=("Arial", 16, "bold"), text_color="#ecf0f1").pack(anchor="w", pady=(0, 6))
+            col_oficina.pack(side="left", fill="both", expand=True)
             self._criar_linha_cards(
                 col_oficina,
                 [
@@ -3826,18 +6764,38 @@ class FrmMenu(ctk.CTk):
                     ("Pendentes", oficina["pendentes"]),
                 ],
             )
-            linha_admin_oficina_2 = ctk.CTkFrame(col_oficina, fg_color="transparent")
-            linha_admin_oficina_2.pack(fill="x", pady=(0, 2))
-            self._criar_card_dashboard(linha_admin_oficina_2, "Finalizados", oficina["finalizados"])
+            linha_oficina_2 = ctk.CTkFrame(col_oficina, fg_color="transparent")
+            linha_oficina_2.pack(fill="x", pady=(0, 2))
+            self._criar_card_dashboard(linha_oficina_2, "Finalizados", oficina["finalizados"])
             self._criar_card_rejeitados_abandono(
-                linha_admin_oficina_2,
+                linha_oficina_2,
                 oficina["rejeitados_abandono_itens"],
                 oficina["rejeitados_abandono_tem_aviso1"],
                 oficina["rejeitados_abandono_tem_aviso2"],
             )
+            self._criar_card_orcamentos_reprovados(
+                linha_oficina_2,
+                oficina.get("reprovados", 0),
+            )
+            self._criar_card_abandono(
+                linha_oficina_2,
+                {
+                    "ativos": oficina.get("abandono_ativos", 0),
+                    "finalizados": oficina.get("abandono_finalizados", 0),
+                    "tem_alerta_75": oficina.get("abandono_tem_alerta_75", False),
+                    "tem_alerta_90": oficina.get("abandono_tem_alerta_90", False),
+                },
+            )
+
+            col_logistica = ctk.CTkFrame(split, fg_color="transparent")
+            col_logistica.pack(side="left", fill="both", expand=True, padx=(6, 0))
+            self._criar_painel_logistica_dashboard(col_logistica)
+        elif mode == "PDV":
+            split = ctk.CTkFrame(parent_dash, fg_color="transparent")
+            split.pack(fill="both", expand=True)
 
             col_pdv = ctk.CTkFrame(split, fg_color="transparent")
-            col_pdv.pack(side="left", fill="both", expand=True, padx=(6, 0))
+            col_pdv.pack(side="left", fill="both", expand=True)
             ctk.CTkLabel(col_pdv, text=t("btn_pdv"), font=("Arial", 16, "bold"), text_color="#ecf0f1").pack(anchor="w", pady=(0, 6))
             self._criar_linha_cards(
                 col_pdv,
@@ -3848,15 +6806,119 @@ class FrmMenu(ctk.CTk):
                 ],
             )
 
-        if self.role in ("ADMIN", "OFICINA", "VENDEDOR"):
-            try:
-                orcamentos, bancada, status_finalizados, aguardando_orcamento, aguardando_retirada = self._consultar_pendencias_login()
-                self._dados_pendencias_dashboard = (orcamentos, bancada, status_finalizados, aguardando_orcamento, aguardando_retirada)
-            except Exception as exc:
-                logger.info("Falha ao montar painel fixo de pendencias: %s", exc)
-                orcamentos, bancada, status_finalizados, aguardando_orcamento, aguardando_retirada = ([], [], [], [], [])
+            col_logistica = ctk.CTkFrame(split, fg_color="transparent")
+            col_logistica.pack(side="left", fill="both", expand=True, padx=(6, 0))
+            self._criar_painel_logistica_dashboard(col_logistica)
+        else: # COMPLETO (ADMIN)
+            # PDV + Oficina à esquerda (PDV no topo, Oficina abaixo) e
+            # FRS LOGÍSTICA à direita, em colunas compactas.
+            split = ctk.CTkFrame(parent_dash, fg_color="transparent")
+            split.pack(fill="both", expand=True)
 
-            self._criar_painel_pendencias_fixo(parent_dash, orcamentos, bancada, status_finalizados, aguardando_orcamento)
+            col_esquerda = ctk.CTkFrame(split, fg_color="transparent")
+            col_esquerda.pack(side="left", fill="both", expand=True, padx=(0, 6))
+
+            bloco_pdv = ctk.CTkFrame(col_esquerda, fg_color="transparent")
+            bloco_pdv.pack(fill="x")
+            ctk.CTkLabel(bloco_pdv, text=t("btn_pdv"), font=("Arial", 16, "bold"), text_color="#ecf0f1").pack(anchor="w", pady=(0, 4))
+            self._criar_linha_cards(
+                bloco_pdv,
+                [
+                    ("Volume de Vendas", self._formatar_moeda(pdv["volume_vendas"])),
+                    ("Entradas/Saídas de Estoque", pdv["estoque_es"]),
+                    ("Vendas do Dia", self._formatar_moeda(pdv["vendas_dia"])),
+                ],
+            )
+
+            bloco_oficina = ctk.CTkFrame(col_esquerda, fg_color="transparent")
+            bloco_oficina.pack(fill="both", expand=True, pady=(8, 0))
+            ctk.CTkLabel(bloco_oficina, text=t("ui_oficina"), font=("Arial", 16, "bold"), text_color="#ecf0f1").pack(anchor="w", pady=(0, 6))
+            self._criar_linha_cards(
+                bloco_oficina,
+                [
+                    ("OS na Bancada", oficina["bancada"]),
+                    ("Total a Receber Oficina", self._formatar_moeda(oficina["receber"])),
+                    ("Pendentes", oficina["pendentes"]),
+                ],
+            )
+            linha_admin_oficina_2 = ctk.CTkFrame(bloco_oficina, fg_color="transparent")
+            linha_admin_oficina_2.pack(fill="x", pady=(0, 2))
+            self._criar_card_dashboard(linha_admin_oficina_2, "Finalizados", oficina["finalizados"])
+            self._criar_card_orcamentos_reprovados(
+                linha_admin_oficina_2,
+                oficina.get("reprovados", 0),
+            )
+            self._criar_card_abandono(
+                linha_admin_oficina_2,
+                {
+                    "ativos": oficina.get("abandono_ativos", 0),
+                    "finalizados": oficina.get("abandono_finalizados", 0),
+                    "tem_alerta_75": oficina.get("abandono_tem_alerta_75", False),
+                    "tem_alerta_90": oficina.get("abandono_tem_alerta_90", False),
+                },
+            )
+
+            col_esquerda.update_idletasks()
+            if self.dashboard_frame is not None:
+                self.dashboard_frame.update_idletasks()
+            altura_pdv = bloco_pdv.winfo_reqheight()
+            altura_oficina = bloco_oficina.winfo_reqheight()
+
+            col_logistica = ctk.CTkFrame(split, fg_color="transparent")
+            col_logistica.pack(side="left", fill="both", expand=True, padx=(6, 0))
+            painel_logistica = ctk.CTkFrame(
+                col_logistica,
+                fg_color="transparent",
+                height=altura_pdv + 8 + altura_oficina,
+            )
+            painel_logistica.pack_propagate(False)
+            painel_logistica.pack(fill="both", expand=False)
+            self._criar_painel_logistica_dashboard(painel_logistica)
+
+            def _ajustar_logistica_dashboard():
+                try:
+                    altura_pdv_atual = bloco_pdv.winfo_reqheight()
+                    altura_oficina_atual = bloco_oficina.winfo_reqheight()
+                    if altura_pdv_atual <= 0 or altura_oficina_atual <= 0:
+                        return
+                    altura_total = altura_pdv_atual + 8 + altura_oficina_atual
+                    if painel_logistica.winfo_height() != altura_total:
+                        painel_logistica.configure(height=altura_total)
+                    if self.dashboard_content is not None:
+                        self.dashboard_content.update_idletasks()
+                except Exception as exc:
+                    logger.info("Falha ao ajustar a logística do dashboard: %s", exc)
+
+            if self.dashboard_frame is not None:
+                self.dashboard_frame.after_idle(_ajustar_logistica_dashboard)
+
+        try:
+            orcamentos, bancada, status_finalizados, aguardando_orcamento, aguardando_retirada = self._consultar_pendencias_login()
+            self._dados_pendencias_dashboard = (orcamentos, bancada, status_finalizados, aguardando_orcamento, aguardando_retirada)
+        except Exception as exc:
+            logger.info("Falha ao montar painel fixo de pendencias: %s", exc)
+            orcamentos, bancada, status_finalizados, aguardando_orcamento, aguardando_retirada = ([], [], [], [], [])
+
+        # --- PRÓXIMAS MANUTENÇÕES (substitui visualmente o espaço de Rejeitados) ---
+        if tem_oficina:
+            try:
+                manutencoes = self._obter_indicadores_manutencao()
+                if manutencoes and manutencoes.get("proximas"):
+                    painel_manutencao = ctk.CTkFrame(parent_dash, fg_color="transparent")
+                    painel_manutencao.pack(fill="x", pady=(6, 4))
+                    self._criar_painel_manutencao_preventiva(painel_manutencao, manutencoes["proximas"])
+            except Exception as exc_mp:
+                logger.info("Falha ao montar painel de manutenção preventiva: %s", exc_mp)
+
+        painel_pendencias = ctk.CTkFrame(parent_dash, fg_color="transparent")
+        painel_pendencias.pack(side="bottom", fill="both", expand=True, pady=(6, 4))
+        self._criar_painel_pendencias_fixo(
+            painel_pendencias,
+            orcamentos,
+            bancada,
+            status_finalizados,
+            aguardando_orcamento,
+        )
 
         self._atualizar_fundo()
 
@@ -4073,15 +7135,61 @@ class FrmMenu(ctk.CTk):
         ctk.CTkButton(pop, text=t("ui_fechar_1"), width=140, fg_color="#7f8c8d", command=pop.destroy).pack(pady=(0, 12))
 
     def _atualizar_contador_licenca(self):
+        if getattr(self, "_contador_licenca_agendado", False):
+            return
+        self._contador_licenca_agendado = True
         try:
-            texto, cor = _obter_info_licenca_visual(role=self.role)
-            self.lbl_contador_licenca.configure(text=texto, text_color=cor)
-        except Exception as e:
-            logger.exception("Erro ao atualizar contador de licença/trial: %s", e)
-            self.lbl_contador_licenca.configure(text=t("ui_licen_a_indispon_vel"), text_color="#6b7280")
-        finally: #
-            if self.winfo_exists():
+            from licensing.async_validation import get_license_status_service
+
+            service = get_license_status_service()
+            service.submit_status()
+
+            def _aplicar():
+                self._contador_licenca_agendado = False
+                if not self.winfo_exists():
+                    return
+                status = service.get_status()
+                if status is None:
+                    tentativas = getattr(self, "_contador_licenca_tentativas", 0) + 1
+                    self._contador_licenca_tentativas = tentativas
+                    if tentativas >= 20:
+                        # Token/Drive ou primeira validação ainda em andamento:
+                        # uma fallback síncrona única, depois volta ao assíncrono.
+                        try:
+                            from config import obter_status_acesso_centralizado_rapido
+                            status = obter_status_acesso_centralizado_rapido()
+                        except Exception:
+                            status = None
+                        self._contador_licenca_tentativas = 0
+                    else:
+                        self.lbl_contador_licenca.configure(
+                            text=t("licenca_carregando", default="Licença: verificando..."),
+                            text_color="#607d8b",
+                        )
+                        self.after(1000, self._atualizar_contador_licenca)
+                        return
+
+                if status is not None:
+                    texto, cor = obter_info_licenca_status(status.as_dict() if hasattr(status, "as_dict") else status)
+                    self.lbl_contador_licenca.configure(text=texto, text_color=cor)
+                else:
+                    self.lbl_contador_licenca.configure(
+                        text=t("ui_licen_a_indispon_vel", default="Licença: indisponível"),
+                        text_color="#6b7280",
+                    )
                 self.after(60000, self._atualizar_contador_licenca)
+            self.after(0, _aplicar)
+        except Exception as e:
+            self._contador_licenca_agendado = False
+            logger.exception("Erro ao atualizar contador de licença/trial: %s", e)
+            try:
+                self.lbl_contador_licenca.configure(
+                    text=t("ui_licen_a_indispon_vel", default="Licença: indisponível"),
+                    text_color="#6b7280",
+                )
+            except Exception:
+                pass
+            self.after(60000, self._atualizar_contador_licenca)
 
     def _verificar_primeira_instalacao(self):
         """Abre tela de dados da oficina na primeira instalação (ADMIN)."""
@@ -4426,6 +7534,565 @@ class FrmMenu(ctk.CTk):
     def abrir_produtos(self):
         FrmProdutos(self)
 
+    def abrir_fornecedores(self):
+        try:
+            FrmFornecedores(self)
+        except Exception as e:
+            messagebox.showerror("Erro", f"Erro ao abrir fornecedores: {e}", parent=self)
+
+    def abrir_abandono(self, os_id_inicial=None):
+        """Abre a tela de gerenciamento de abandono de O.S."""
+        try:
+            from core.acompanhamento_os_service import (
+                obter_acompanhamentos_ativos,
+                obter_acompanhamento_os,
+                calcular_dias_efetivos,
+                marcos_atingidos,
+                proximo_marco_pendente,
+                registrar_prorrogacao,
+                encerrar_acompanhamento_administrativo,
+                registrar_anexo_abandono,
+                listar_anexos_abandono,
+                abrir_periodo_ausencia,
+                obter_periodo_aberto,
+                atualizar_situacao_periodo,
+                registrar_notificacao,
+                atualizar_resultado_notificacao,
+                listar_notificacoes_abandono,
+                registrar_resposta_cliente_periodo,
+                MARCOS_PERIODO,
+                MARCO_DESTINACAO_180,
+                NOTIFICACAO_PLANEJADO,
+                NOTIFICACAO_TENTATIVA,
+                NOTIFICACAO_ENVIADO,
+                SITUACAO_COMUNICACAO_PREPARADA,
+                SITUACAO_COMUNICACAO_TENTADA,
+                SITUACAO_COMUNICACAO_CONFIRMADA,
+            )
+            from core.pdf_dossie_abandono import gerar_pdf_dossie_abandono
+            from core.os_repository import obter_historico_os
+            import os, re, webbrowser, datetime as _dt
+            from urllib.parse import quote as _quote_url
+
+            win = ctk.CTkToplevel(self)
+            win.title(t("abandono_titulo_janela", default="Acompanhamento de Abandono — O.S."))
+            win.geometry("1200x700")
+            win.lift()
+            win.focus_force()
+            win.grab_set()
+
+            ctk.CTkLabel(win, text=t("abandono_titulo_tela", default="Acompanhamento de Abandono — Ordens de Serviço"),
+                         font=("Arial", 18, "bold")).pack(pady=(15, 5))
+
+            # --- Tabela de acompanhamentos ativos ---
+            f_tab = ctk.CTkFrame(win)
+            f_tab.pack(fill="both", expand=True, padx=20, pady=10)
+
+            colunas = ("os_id", "cliente", "telefone", "entrada", "dias_efetivos", "etapa", "situacao")
+            tabela = ttk.Treeview(f_tab, columns=colunas, show="headings")
+            headings = {
+                "os_id": "O.S.", "cliente": t("abandono_col_cliente", default="Cliente"), "telefone": t("abandono_col_telefone", default="Telefone"),
+                "entrada": t("abandono_col_disponibilidade", default="Disponibilidade p/ retirada"), "dias_efetivos": t("abandono_col_dias_efetivos", default="Dias Efetivos"),
+                "etapa": t("abandono_col_etapa", default="Etapa"), "situacao": t("abandono_col_custodia", default="Custódia"),
+            }
+            widths = {"os_id": 60, "cliente": 250, "telefone": 140, "entrada": 140,
+                      "dias_efetivos": 90, "etapa": 100, "situacao": 120}
+            for col in colunas:
+                tabela.heading(col, text=headings[col])
+                tabela.column(col, width=widths.get(col, 100))
+
+            scroll = ttk.Scrollbar(f_tab, orient="vertical", command=tabela.yview)
+            tabela.configure(yscrollcommand=scroll.set)
+            tabela.pack(side="left", fill="both", expand=True)
+            scroll.pack(side="right", fill="y")
+
+            detalhes_var = {"os_id": None}
+
+            def carregar():
+                for i in tabela.get_children():
+                    tabela.delete(i)
+                try:
+                    for a in obter_acompanhamentos_ativos():
+                        os_id = int(a["os_id"])
+                        dias = calcular_dias_efetivos(os_id)
+                        tabela.insert("", "end", values=(
+                            os_id,
+                            a.get("cliente", ""),
+                            a.get("telefone_cliente_whatsapp", ""),
+                            a.get("data_entrada_fisica", "")[:10] if a.get("data_entrada_fisica") else "",
+                            f"{dias:.1f}",
+                            a.get("etapa", ""),
+                            a.get("situacao_custodia", ""),
+                        ))
+                except Exception as exc:
+                    messagebox.showerror(t("msg_titulo_erro", default="Erro"), t("abandono_falha_carregar", default="Falha ao carregar abandonos: {exc}").format(exc=exc), parent=win)
+
+            def ao_selecionar(_e):
+                sel = tabela.selection()
+                if not sel:
+                    return
+                item = tabela.item(sel[0], "values")
+                detalhes_var["os_id"] = int(item[0])
+                carregar_detalhes(int(item[0]))
+
+            tabela.bind("<<TreeviewSelect>>", ao_selecionar)
+
+            # --- Painel de detalhes ---
+            f_det = ctk.CTkFrame(win)
+            f_det.pack(fill="x", padx=20, pady=(0, 10))
+
+            lbl_det = ctk.CTkLabel(f_det, text=t("abandono_selecione_detalhes", default="Selecione uma O.S. para ver detalhes"),
+                                   font=("Arial", 12))
+            lbl_det.pack(pady=5)
+
+            txt_det = ctk.CTkTextbox(f_det, height=200, width=900)
+            txt_det.pack(pady=(0, 10))
+
+            def carregar_detalhes(os_id):
+                try:
+                    a = obter_acompanhamento_os(os_id)
+                    dias = calcular_dias_efetivos(os_id)
+                    marcos = marcos_atingidos(os_id)
+                    proximo = proximo_marco_pendente(os_id)
+                    historico = obter_historico_os(os_id) or []
+                    anexos = listar_anexos_abandono(os_id) or []
+
+                    linhas = [
+                        f"O.S.: {os_id}",
+                        t("abandono_det_cliente", default="Cliente: {valor}").format(valor=a.get('cliente','') if a else ''),
+                        t("abandono_det_telefone", default="Telefone: {valor}").format(valor=a.get('telefone_cliente_whatsapp','') if a else ''),
+                        t("abandono_det_disponibilidade", default="Disponibilidade para retirada (início da contagem): {valor}").format(valor=a.get('data_entrada_fisica','') if a else ''),
+                        t("abandono_det_dias", default="Dias efetivos: {valor}").format(valor=f"{dias:.1f}"),
+                        t("abandono_det_etapa", default="Etapa: {valor}").format(valor=a.get('etapa','') if a else ''),
+                        t("abandono_det_custodia", default="Custódia: {valor}").format(valor=a.get('situacao_custodia','') if a else ''),
+                        t("abandono_det_destino", default="Destino: {valor}").format(valor=a.get('destino_decisao','—') if a else ''),
+                        t("abandono_det_ciclo", default="Ciclo atual: {valor}").format(valor=(a.get('numero_ciclo_atual', 1) if a else 1)),
+                        "",
+                        t("abandono_marcos_atingidos", default="MARCOS ATINGIDOS:"),
+                    ]
+                    for m in marcos:
+                        linhas.append(t("abandono_marco_item", default="  - {tipo} ({dias} dias)").format(tipo=m['tipo'], dias=m['marco_dias']))
+                    if proximo:
+                        linhas.append(f"")
+                        linhas.append(t("abandono_proximo_marco", default="PRÓXIMO MARCO: {tipo} ({dias} dias)").format(tipo=proximo['tipo'], dias=proximo['marco_dias']))
+                    linhas.append("")
+                    linhas.append(t("abandono_historico_recente", default="HISTÓRICO (últimos 10):"))
+                    for h in historico[-10:]:
+                        linhas.append(f"  {h.get('data_hora','')} | {h.get('acao','')} | {h.get('usuario','')}")
+                    linhas.append("")
+                    linhas.append(t("abandono_anexos_titulo", default="ANEXOS:"))
+                    for an in anexos:
+                        linhas.append(f"  - {an.get('nome_arquivo','')} ({an.get('tipo','')})")
+
+                    txt_det.delete("1.0", "end")
+                    txt_det.insert("1.0", "\n".join(linhas))
+                except Exception as exc:
+                    txt_det.delete("1.0", "end")
+                    txt_det.insert("1.0", t("abandono_erro_carregar_detalhes", default="Erro ao carregar detalhes: {exc}").format(exc=exc))
+
+            # --- Botões de ação ---
+            f_btns = ctk.CTkFrame(win, fg_color="transparent")
+            f_btns.pack(fill="x", padx=20, pady=(0, 15))
+
+            def _os_selecionada(titulo):
+                os_id_sel = detalhes_var.get("os_id")
+                if not os_id_sel:
+                    messagebox.showwarning(titulo, t("abandono_selecione_os", default="Selecione uma O.S. na lista."), parent=win)
+                    return None
+                return int(os_id_sel)
+
+            def _usuario_atual():
+                return getattr(self, "usuario", "SISTEMA") or "SISTEMA"
+
+            def _marco_atual(dias):
+                marco = MARCOS_PERIODO[0]
+                for _m in MARCOS_PERIODO:
+                    if dias >= _m:
+                        marco = _m
+                return marco
+
+            def _atualizar(os_id_atual):
+                carregar()
+                if os_id_atual:
+                    carregar_detalhes(int(os_id_atual))
+
+            def _pdf_valido(caminho_dossie):
+                try:
+                    if not os.path.isfile(caminho_dossie):
+                        return False
+                    if os.path.getsize(caminho_dossie) == 0:
+                        return False
+                    with open(caminho_dossie, "rb") as _fh:
+                        return _fh.read(5) == b"%PDF-"
+                except Exception:
+                    return False
+
+            def preparar_comunicacao():
+                titulo_com = t("abandono_titulo_comunicacao", default="Comunicação")
+                os_id = _os_selecionada(titulo_com)
+                if not os_id:
+                    return
+                try:
+                    acompanhamento = obter_acompanhamento_os(int(os_id)) or {}
+                    dias = float(calcular_dias_efetivos(int(os_id)))
+                    marco = _marco_atual(dias)
+                    usuario = _usuario_atual()
+                    periodo_id = abrir_periodo_ausencia(int(os_id), int(marco), dias, usuario)
+                    telefone = str(acompanhamento.get("telefone_cliente_whatsapp") or "")
+                    cliente = str(acompanhamento.get("cliente") or t("abandono_cliente_generico", default="Cliente"))
+                    data_planejada = _dt.datetime.now().astimezone().isoformat()
+                    tipo_evento = f"COMUNICACAO_{marco}"
+                    notificacao_id = registrar_notificacao(
+                        int(os_id),
+                        tipo_evento,
+                        "whatsapp",
+                        telefone,
+                        data_planejada,
+                        resultado=NOTIFICACAO_PLANEJADO,
+                        responsavel=usuario,
+                        tentativa_numero=1,
+                    )
+                    if not notificacao_id:
+                        # 6S-03: busca em todos os ciclos para evitar duplicatas em race condition
+                        for _n in (listar_notificacoes_abandono(int(os_id), incluir_todos_ciclos=True) or []):
+                            if (
+                                str(_n.get("tipo_evento") or "") == tipo_evento
+                                and str(_n.get("data_planejada") or "") == data_planejada
+                            ):
+                                notificacao_id = _n.get("id")
+                                break
+                    if periodo_id:
+                        atualizar_situacao_periodo(
+                            int(periodo_id), SITUACAO_COMUNICACAO_PREPARADA, usuario
+                        )
+                    mensagem = t(
+                        "abandono_whatsapp_mensagem",
+                        default="Olá, {cliente}! Tudo bem?\n\nSua O.S. nº {os_id} está aguardando retirada há {dias} dias efetivos. Poderia nos confirmar quando pretende retirar o equipamento?\n\nObrigado pela atenção.",
+                    ).format(cliente=cliente, os_id=int(os_id), dias=f"{dias:.0f}")
+                    digitos = re.sub(r"\D", "", telefone)
+                    if digitos:
+                        link = f"https://wa.me/{digitos}?text={_quote_url(mensagem)}"
+                    else:
+                        link = f"https://wa.me/?text={_quote_url(mensagem)}"
+                    try:
+                        webbrowser.open(link)
+                    except Exception:
+                        pass
+                    tentou = messagebox.askyesno(
+                        titulo_com,
+                        t("abandono_com_pergunta_tentativa", default="A tentativa de contato pelo WhatsApp foi registrada?"),
+                        parent=win,
+                    )
+                    if not tentou:
+                        messagebox.showinfo(
+                            titulo_com,
+                            t("abandono_com_apenas_preparada", default="Comunicação apenas preparada; tentativa NÃO registrada."),
+                            parent=win,
+                        )
+                    else:
+                        if notificacao_id:
+                            atualizar_resultado_notificacao(
+                                int(notificacao_id), NOTIFICACAO_TENTATIVA
+                            )
+                        if periodo_id:
+                            atualizar_situacao_periodo(
+                                int(periodo_id), SITUACAO_COMUNICACAO_TENTADA, usuario
+                            )
+                        confirmou = messagebox.askyesno(
+                            titulo_com,
+                            t("abandono_com_pergunta_confirmado", default="O envio foi confirmado (o cliente recebeu/respondeu)?"),
+                            parent=win,
+                        )
+                        if confirmou:
+                            if notificacao_id:
+                                atualizar_resultado_notificacao(
+                                    int(notificacao_id), NOTIFICACAO_ENVIADO
+                                )
+                            if periodo_id:
+                                atualizar_situacao_periodo(
+                                    int(periodo_id),
+                                    SITUACAO_COMUNICACAO_CONFIRMADA,
+                                    usuario,
+                                )
+                            messagebox.showinfo(
+                                titulo_com, t("abandono_com_envio_confirmado_ok", default="Envio confirmado registrado."), parent=win
+                            )
+                        else:
+                            messagebox.showinfo(
+                                titulo_com,
+                                t("abandono_com_tentativa_nao_confirmado", default="Tentativa registrada; envio NÃO confirmado."),
+                                parent=win,
+                            )
+                except Exception as exc:
+                    messagebox.showerror(titulo_com, t("abandono_falha_curta", default="Falha: {exc}").format(exc=exc), parent=win)
+                _atualizar(os_id)
+
+            def registrar_destinacao():
+                titulo_dest = t("abandono_titulo_destinacao", default="Destinação")
+                os_id = _os_selecionada(titulo_dest)
+                if not os_id:
+                    return
+                acompanhamento = obter_acompanhamento_os(int(os_id)) or {}
+                if str(acompanhamento.get("situacao_custodia") or "").strip().lower() == "saida_registrada":
+                    messagebox.showwarning(
+                        titulo_dest,
+                        t("abandono_dest_saida_bloqueada", default="Saída/retirada já registrada: destinação bloqueada."),
+                        parent=win,
+                    )
+                    return
+                dias = float(calcular_dias_efetivos(int(os_id)))
+                if dias < MARCO_DESTINACAO_180:
+                    messagebox.showwarning(
+                        titulo_dest,
+                        t("abandono_dest_prazo_insuficiente", default="Acompanhamento com {dias} dias efetivos: a destinação administrativa somente é apta a partir de {minimo} dias.").format(dias=f"{dias:.1f}", minimo=MARCO_DESTINACAO_180),
+                        parent=win,
+                    )
+                    return
+                destino = simpledialog.askstring(
+                    titulo_dest,
+                    t("abandono_dest_decisao_prompt", default="Decisão de destinação (ex.: SUCATA, DESMONTAGEM_PECAS, OUTROS):"),
+                    parent=win,
+                )
+                if not destino or not destino.strip():
+                    return
+                caminho_existente = str(acompanhamento.get("caminho_pdf_dossie") or "")
+                kwargs_pasta = {
+                    "parent": win,
+                    "title": t("abandono_dest_selecionar_pasta", default="Selecione a pasta do cliente para salvar o dossiê"),
+                }
+                if caminho_existente and os.path.dirname(caminho_existente):
+                    kwargs_pasta["initialdir"] = os.path.dirname(caminho_existente)
+                pasta = filedialog.askdirectory(**kwargs_pasta)
+                if not pasta:
+                    messagebox.showinfo(
+                        titulo_dest,
+                        t("abandono_dest_sem_pasta", default="Nenhuma pasta selecionada: acompanhamento NÃO encerrado."),
+                        parent=win,
+                    )
+                    return
+                caminho = os.path.join(pasta, f"dossie_abandono_os_{os_id}.pdf")
+                if os.path.isfile(caminho):
+                    if not messagebox.askyesno(
+                        titulo_dest,
+                        t("abandono_dest_sobrescrever", default="Já existe um arquivo neste local. Sobrescrever em:\n{caminho}?").format(caminho=caminho),
+                        parent=win,
+                    ):
+                        return
+                try:
+                    gerar_pdf_dossie_abandono(int(os_id), caminho)
+                except Exception as exc:
+                    messagebox.showerror(
+                        titulo_dest,
+                        t("abandono_dest_erro_gerar", default="Falha ao gerar o dossiê; acompanhamento NÃO encerrado: {exc}").format(exc=exc),
+                        parent=win,
+                    )
+                    return
+                if not _pdf_valido(caminho):
+                    messagebox.showerror(
+                        titulo_dest,
+                        t("abandono_dest_pdf_invalido", default="O dossiê gerado é inválido; acompanhamento NÃO encerrado."),
+                        parent=win,
+                    )
+                    return
+                encerrado = encerrar_acompanhamento_administrativo(
+                    int(os_id),
+                    destino.strip(),
+                    usuario=_usuario_atual(),
+                    caminho_pdf_dossie=caminho,
+                )
+                if encerrado:
+                    messagebox.showinfo(
+                        titulo_dest,
+                        t("abandono_dest_sucesso", default="Dossiê salvo e validado em:\n{caminho}\nAcompanhamento encerrado.").format(caminho=caminho),
+                        parent=win,
+                    )
+                else:
+                    messagebox.showerror(
+                        titulo_dest,
+                        t("abandono_dest_rejeitado", default="Dossiê gerado, mas o encerramento foi rejeitado (verifique os 180 dias efetivos e a saída registrada)."),
+                        parent=win,
+                    )
+                _atualizar(os_id)
+
+            def registrar_resposta():
+                titulo_resp = t("abandono_titulo_resposta", default="Resposta do Cliente")
+                os_id = _os_selecionada(titulo_resp)
+                if not os_id:
+                    return
+                resposta = simpledialog.askstring(
+                    titulo_resp, t("abandono_resposta_prompt", default="Resposta do cliente:"), parent=win
+                )
+                if not resposta or not resposta.strip():
+                    return
+                try:
+                    dias_resp = float(calcular_dias_efetivos(int(os_id)))
+                    marco_resp = _marco_atual(dias_resp)
+                    periodo_resp = obter_periodo_aberto(int(os_id), int(marco_resp))
+                    if periodo_resp:
+                        periodo_id_resp = int(periodo_resp["id"])
+                    else:
+                        periodo_id_resp = abrir_periodo_ausencia(
+                            int(os_id), int(marco_resp), dias_resp, _usuario_atual()
+                        )
+                    if not periodo_id_resp:
+                        raise RuntimeError(t("abandono_resposta_erro_periodo", default="período de ausência não pôde ser aberto"))
+                    registrar_resposta_cliente_periodo(
+                        int(os_id),
+                        int(periodo_id_resp),
+                        resposta.strip(),
+                        detalhes=t("abandono_resposta_detalhe", default="Resposta do cliente registrada na tela de Abandono: {resposta}").format(resposta=resposta.strip()),
+                        usuario=_usuario_atual(),
+                    )
+                    messagebox.showinfo(
+                        titulo_resp,
+                        t("abandono_resposta_sucesso", default="Resposta do cliente registrada com sucesso."),
+                        parent=win,
+                    )
+                except Exception as exc:
+                    messagebox.showerror(titulo_resp, t("abandono_falha_curta", default="Falha: {exc}").format(exc=exc), parent=win)
+                _atualizar(os_id)
+
+            def registrar_pro():
+                titulo_pro = t("abandono_titulo_prorrogacao", default="Prorrogação")
+                os_id = _os_selecionada(titulo_pro)
+                if not os_id:
+                    return
+                dias_txt = simpledialog.askstring(titulo_pro, t("abandono_prorrog_dias_prompt", default="Dias corridos de prazo:"), parent=win)
+                if not dias_txt:
+                    return
+                try:
+                    dias = int(dias_txt)
+                except ValueError:
+                    messagebox.showerror(titulo_pro, t("abandono_prorrog_dias_invalido", default="Informe um número válido de dias."), parent=win)
+                    return
+                if dias <= 0:
+                    messagebox.showerror(titulo_pro, t("abandono_prorrog_dias_zero", default="Informe um número de dias maior que zero."), parent=win)
+                    return
+                just = simpledialog.askstring(titulo_pro, t("abandono_prorrog_justificativa", default="Justificativa:"), parent=win)
+                if not just:
+                    return
+                try:
+                    prorrogacao_id = registrar_prorrogacao(
+                        os_id=int(os_id),
+                        contato_data_hora=_dt.datetime.now().astimezone().isoformat(),
+                        justificativa=just,
+                        prazo_concedido_dias_corridos=dias,
+                        responsavel=_usuario_atual(),
+                    )
+                    if not prorrogacao_id:
+                        messagebox.showerror(
+                            titulo_pro,
+                            t("abandono_prorrog_nao_registrada", default="A prorrogação não foi registrada."),
+                            parent=win,
+                        )
+                        return
+                    messagebox.showinfo(titulo_pro, t("abandono_prorrog_sucesso", default="Prorrogação registrada com sucesso."), parent=win)
+                    _atualizar(os_id)
+                except Exception as exc:
+                    messagebox.showerror(titulo_pro, t("abandono_falha_curta", default="Falha: {exc}").format(exc=exc), parent=win)
+
+            def adicionar_documento():
+                titulo_doc = t("abandono_titulo_adicionar_documento", default="Adicionar Documento")
+                os_id = _os_selecionada(titulo_doc)
+                if not os_id:
+                    return
+                caminho_doc = filedialog.askopenfilename(
+                    parent=win,
+                    title=t("abandono_doc_titulo_selecionar", default="Adicionar documento ao dossiê"),
+                    filetypes=[
+                        (t("abandono_doc_filtro_documentos", default="Documentos"), "*.pdf *.txt *.png *.jpg *.jpeg *.bmp *.gif *.webp"),
+                        (t("abandono_doc_filtro_todos", default="Todos os arquivos"), "*.*"),
+                    ],
+                )
+                if not caminho_doc:
+                    return
+                _tipo_padrao_doc = t("abandono_doc_tipo_padrao", default="documento")
+                tipo_doc = simpledialog.askstring(
+                    titulo_doc,
+                    t("abandono_doc_tipo_prompt", default="Tipo do documento:"),
+                    parent=win,
+                    initialvalue=_tipo_padrao_doc,
+                )
+                if tipo_doc is None:
+                    return
+                try:
+                    anexo_id = registrar_anexo_abandono(
+                        int(os_id),
+                        caminho_doc,
+                        (tipo_doc or _tipo_padrao_doc).strip() or _tipo_padrao_doc,
+                        _usuario_atual(),
+                    )
+                except Exception as exc:
+                    messagebox.showerror(titulo_doc, t("abandono_falha_curta", default="Falha: {exc}").format(exc=exc), parent=win)
+                    return
+                if anexo_id:
+                    messagebox.showinfo(
+                        titulo_doc,
+                        t("abandono_doc_sucesso", default="Documento adicionado ao dossiê com sucesso."),
+                        parent=win,
+                    )
+                    _atualizar(os_id)
+                else:
+                    messagebox.showerror(
+                        titulo_doc,
+                        t("abandono_doc_nao_adicionado", default="O documento não foi adicionado."),
+                        parent=win,
+                    )
+
+            ctk.CTkButton(f_btns, text=t("abandono_btn_preparar_comunicacao", default="Preparar Comunicação"), fg_color="#2980b9",
+                          width=160, command=preparar_comunicacao).pack(side="left", padx=4)
+            ctk.CTkButton(f_btns, text=t("abandono_btn_registrar_destinacao", default="Registrar Destinação"), fg_color="#c0392b",
+                          width=160, command=registrar_destinacao).pack(side="left", padx=4)
+            ctk.CTkButton(f_btns, text=t("abandono_btn_registrar_resposta", default="Registrar Resposta do Cliente"), fg_color="#27ae60",
+                          width=200, command=registrar_resposta).pack(side="left", padx=4)
+            ctk.CTkButton(f_btns, text=t("abandono_btn_prorrogar_prazo", default="Prorrogar Prazo"), fg_color="#f39c12",
+                          width=140, command=registrar_pro).pack(side="left", padx=4)
+            ctk.CTkButton(f_btns, text=t("abandono_btn_adicionar_documento", default="Adicionar Documento"), fg_color="#8e44ad",
+                          width=160, command=adicionar_documento).pack(side="left", padx=4)
+            ctk.CTkButton(f_btns, text=t("btn_fechar", default="Fechar"), fg_color="#7f8c8d",
+                          width=100, command=win.destroy).pack(side="right", padx=5)
+
+            carregar()
+
+            if os_id_inicial:
+                try:
+                    for _iid in tabela.get_children():
+                        _vals_ini = tabela.item(_iid, "values")
+                        if _vals_ini and int(_vals_ini[0]) == int(os_id_inicial):
+                            tabela.selection_set(_iid)
+                            tabela.focus(_iid)
+                            carregar_detalhes(int(os_id_inicial))
+                            break
+                except Exception:
+                    pass
+
+        except Exception as e:
+            messagebox.showerror(t("msg_titulo_erro", default="Erro"), t("abandono_erro_abrir", default="Erro ao abrir abandono: {e}").format(e=e), parent=self)
+
+    def abrir_logistica(self):
+        """Abre a janela independente de logística, respeitando a licença."""
+        try:
+            from core.logistica.acesso import pode_abrir_interface_logistica
+            from core.logistica.ui import FrmLogistica
+
+            if not pode_abrir_interface_logistica(str(getattr(self, "role", "") or "operador")):
+                messagebox.showwarning(
+                    t("log_ui_tit_atencao", default="Atenção"),
+                    t(
+                        "log_ui_licenca_inativa",
+                        default="A licença de logística não está ativa para esta instalação.",
+                    ),
+                    parent=self,
+                )
+                return
+            FrmLogistica(self)
+        except Exception as e:
+            messagebox.showerror(
+                t("msg_titulo_erro", default="Erro"),
+                t("log_ui_erro_contratar", default="Erro ao abrir logística: {erro}").format(erro=e),
+                parent=self,
+            )
+
     def abrir_caixa(self):
         try:
             from tela_financeiro import FrmFinanceiro
@@ -4527,6 +8194,19 @@ class FrmMenu(ctk.CTk):
         except Exception as e:
             logger.exception("Erro ao abrir tela de Dados da Oficina: %s", e)
             messagebox.showerror("Erro", f"Não foi possível abrir a tela de Dados da Oficina: {e}", parent=self)
+
+    def abrir_central_notas_fiscais(self):
+        if self.role != "ADMIN":
+            messagebox.showwarning("Acesso negado", "Somente ADMIN pode acessar a Central de Notas Fiscais.", parent=self)
+            return
+
+        try:
+            from central_notas_fiscais import abrir_central_notas_fiscais as _abrir_central
+            self.update_idletasks()
+            self.after_idle(lambda: _abrir_central(self, self.usuario, self.role))
+        except Exception as e:
+            logger.exception("Erro ao abrir Central de Notas Fiscais: %s", e)
+            messagebox.showerror("Erro", f"Não foi possível abrir a Central de Notas Fiscais: {e}", parent=self)
 
     def abrir_cadastro_usuario(self):
         if self.role != "ADMIN":

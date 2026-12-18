@@ -167,6 +167,7 @@ from config import (
     obter_chave_instalacao,
     obter_chave_instalacao_frs,
     diagnosticar_chave_licenca,
+    agendar_sincronizacao_email_oficina_central,
     validar_chave_licenca,
     iniciar_sincronizacao_hibrida_nuvem,
     iniciar_listener_firebase_realtime,
@@ -175,6 +176,7 @@ from config import (
     bloqueio_loop_update_ativo,
     INFINITEPAY_LINK_PAGAMENTO,
 )
+from core.os_repository import migrar_manutencao_preventiva_bases_antigas
 from shutdown_utils import fechar_sistema
 
 # Compatibilidade com versões de config.py que não expõem mais estas funções.
@@ -631,6 +633,16 @@ def _exibir_janela_eula() -> bool:
     return aceito["valor"]
 
 
+def _garantir_estrutura_rastreio_inicial() -> None:
+    """Cria/atualiza o schema de rastreio apenas uma vez por instalação."""
+    try:
+        from core.logistica.migration import garantir_estrutura_rastreio_inicial
+
+        garantir_estrutura_rastreio_inicial()
+    except Exception:
+        logger.exception("[startup] Falha ao garantir estrutura de rastreio; seguindo sem bloqueio.")
+
+
 def _inicializar_fluxo_pos_termos() -> None:
     global _APP_INIT_DONE
     if _APP_INIT_DONE:
@@ -638,6 +650,26 @@ def _inicializar_fluxo_pos_termos() -> None:
     logger.info("[startup] Inicializando esquema do banco antes de consultar trial/licença.")
     try:
         inicializar_banco()
+        _garantir_estrutura_rastreio_inicial()
+
+        # Migração automática de manutenção preventiva para bases antigas.
+        # Executa após inicializar_banco() e nunca bloqueia a abertura do sistema.
+        # A própria função controla a idempotência via flag mp_migration_v1 e
+        # faz rollback total em caso de erro, sem afetar o fluxo de login.
+        try:
+            _resultado_mp = migrar_manutencao_preventiva_bases_antigas()
+            logger.info(
+                "[startup] Migração MP: processados=%s, ignorados=%s, erros=%s, motivo=%s",
+                _resultado_mp.get("processados"),
+                _resultado_mp.get("ignorados"),
+                _resultado_mp.get("erros"),
+                _resultado_mp.get("motivo"),
+            )
+        except Exception as exc_mp:
+            logger.exception(
+                "[startup] Falha na migração automática de manutenção preventiva: %s",
+                exc_mp,
+            )
     except Exception as exc:
         logger.exception("[startup] Falha ao inicializar o banco antes do login.")
         mensagem = (
@@ -1523,47 +1555,80 @@ def abrir_tela_ativacao():
         btn_copiar.configure(text=t("ui_copiado_1"))
         dialog.after(2000, lambda: btn_copiar.configure(text=t("ui_copiar_chave")))
 
-        enviar = messagebox.askyesno(
+        enviar = messagebox.askquestion(
             "Chave de instalação copiada",
-            "Chave de instalação copiada. Deseja enviar para a FRS Solutions pelo WhatsApp?",
+            "Chave de instalação copiada.\n\n"
+            "Deseja enviar a chave para a FRS Solutions por:\n"
+            "  Sim  = WhatsApp (+55 11 2303-0407)\n"
+            "  Não  = E-mail (frs.suporte.oficina@gmail.com)\n"
+            "  Cancelar = apenas copiar para a área de transferência",
+            icon="question",
             parent=dialog,
         )
-        if not enviar:
-            return
-
-        numero = _obter_numero_whatsapp_admin()
-        if not numero:
-            messagebox.showwarning(
-                "WhatsApp",
-                "Número do administrador não configurado em config.cfg (app.whatsapp_admin). "
-                "A chave permanece copiada na área de transferência.",
-                parent=dialog,
-            )
+        if enviar == "cancel":
             return
 
         texto = (
             "Olá, FRS Solutions! Preciso ativar minha FRS Oficina de Pesca. "
             f"Segue minha chave de instalação: {chave_inst}"
         )
-        link = f"https://wa.me/{numero}?text={quote_plus(texto)}"
+
+        if enviar == "yes":
+            numero = _obter_numero_whatsapp_admin()
+            if not numero:
+                messagebox.showwarning(
+                    "WhatsApp",
+                    "Número do administrador não configurado em config.cfg (app.whatsapp_admin). "
+                    "A chave permanece copiada na área de transferência.",
+                    parent=dialog,
+                )
+                return
+            link = f"https://wa.me/{numero}?text={quote_plus(texto)}"
+
+            try:
+                abriu = bool(webbrowser.open(link, new=2))
+                if abriu:
+                    return
+            except Exception as e:
+                logger.info("Falha ao abrir WhatsApp com webbrowser: %s", e)
+
+            try:
+                if hasattr(os, "startfile"):
+                    os.startfile(link)  # type: ignore[attr-defined]
+                    return
+            except Exception as e:
+                logger.info("Falha ao abrir WhatsApp com os.startfile: %s", e)
+
+            messagebox.showwarning(
+                "WhatsApp",
+                "Não foi possível abrir o WhatsApp automaticamente. "
+                "A chave permanece copiada na área de transferência.",
+                parent=dialog,
+            )
+            return
+
+        # Enviar por e-mail
+        assunto = quote_plus("Ativação de licença - FRS Oficina de Pesca")
+        corpo = quote_plus(texto)
+        link_mailto = f"mailto:frs.suporte.oficina@gmail.com?subject={assunto}&body={corpo}"
 
         try:
-            abriu = bool(webbrowser.open(link, new=2))
+            abriu = bool(webbrowser.open(link_mailto, new=2))
             if abriu:
                 return
         except Exception as e:
-            logger.info("Falha ao abrir WhatsApp com webbrowser: %s", e)
+            logger.info("Falha ao abrir e-mail com webbrowser: %s", e)
 
         try:
             if hasattr(os, "startfile"):
-                os.startfile(link)  # type: ignore[attr-defined]
+                os.startfile(link_mailto)  # type: ignore[attr-defined]
                 return
         except Exception as e:
-            logger.info("Falha ao abrir WhatsApp com os.startfile: %s", e)
+            logger.info("Falha ao abrir e-mail com os.startfile: %s", e)
 
         messagebox.showwarning(
-            "WhatsApp",
-            "Não foi possível abrir o WhatsApp automaticamente. "
+            "E-mail",
+            "Não foi possível abrir o cliente de e-mail automaticamente. "
             "A chave permanece copiada na área de transferência.",
             parent=dialog,
         )
@@ -1594,6 +1659,41 @@ def abrir_tela_ativacao():
         if ok:
             label_status.configure(text=t("ui_licen_a_ativada_com_sucesso"), text_color="#2ecc71")
             atualizar_status_trial_tela()
+            try:
+                agendar_sincronizacao_email_oficina_central()
+            except Exception:
+                pass
+            # Exibir confirmação explícita com detalhes da licença
+            try:
+                from config import (
+                    obter_tipo_licenca, obter_validade_licenca,
+                    obter_cliente_licenca, obter_status_licenca,
+                )
+                tipo = str(obter_tipo_licenca() or "INATIVA").strip().upper()
+                cliente = str(obter_cliente_licenca() or "").strip()
+                validade = str(obter_validade_licenca() or "").strip()
+                tipo_txt = {
+                    "PERMANENTE": "Permanente",
+                    "TRIAL": "Trial (avaliação de 15 dias)",
+                    "MENSAL": "Mensal",
+                    "ATIVA": "Mensal",
+                    "TOKEN": "Mensal",
+                }.get(tipo, "Inativa")
+                msg_detalhe = (
+                    f"Licença ativada com sucesso!\n\n"
+                    f"Tipo: {tipo_txt}\n"
+                    f"Status: Ativa\n"
+                )
+                if cliente:
+                    msg_detalhe += f"Cliente: {cliente}\n"
+                if validade:
+                    msg_detalhe += f"Validade: {validade}\n"
+                if tipo == "TRIAL":
+                    msg_detalhe += "\nAviso: esta é uma avaliação de 15 dias. "
+                    msg_detalhe += "Algumas funcionalidades podem estar limitadas durante o período de trial."
+                messagebox.showinfo("Ativação", msg_detalhe, parent=dialog)
+            except Exception:
+                messagebox.showinfo("Ativação", "Licença ativada com sucesso.", parent=dialog)
             dialog.after(80, dialog.destroy)
             return
 

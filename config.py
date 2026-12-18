@@ -1120,6 +1120,8 @@ def obter_modo_operacao() -> str:
 
 def _restaurar_banco_por_backup_se_necessario() -> tuple[bool, str]:
     """Restaura oficina.db automaticamente do backup mais recente quando ausente."""
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return False, "Restauração de backup desativada no modo de auditoria visual."
     try:
         if os.path.exists(CAMINHO_BANCO) and os.path.getsize(CAMINHO_BANCO) > 0:
             return False, "Banco local jÃ¡ existe; restauraÃ§Ã£o automÃ¡tica nÃ£o necessÃ¡ria."
@@ -1254,6 +1256,8 @@ def _obter_config_envio_logs() -> tuple[bool, str, str, int]:
 
 def enviar_log_automatico_quinzenal() -> tuple[bool, str]:
     """Envia o log principal ao suporte quando completar o intervalo configurado."""
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return False, "Envio de logs desativado no modo de auditoria visual."
     log = get_logger("suporte")
     habilitado, url, token, intervalo = _obter_config_envio_logs()
     if not habilitado:
@@ -1377,10 +1381,57 @@ def listar_os_rejeitados_abandono_dashboard(
                     COALESCE(data_finalizacao, ''),
                     COALESCE(data_entrega, '')
                 FROM orcamentos_aguardo
-                WHERE UPPER(COALESCE(status, '')) IN ('REPROVADO', 'ABANDONO')
+                WHERE UPPER(COALESCE(status, '')) IN ('REPROVADO', 'REPROVADA', 'ABANDONO')
                 """
             )
             rows = cursor.fetchall()
+
+            # Coerência com o acompanhamento oficial (Fase 6K): quando a
+            # tabela existe, saída registrada ou encerramento administrativo
+            # excluem o item do card legado; a disponibilidade para retirada
+            # registrada no acompanhamento é a referência preferencial.
+            acompanhamentos = {}
+            try:
+                cursor.execute(
+                    """
+                    SELECT os_id, COALESCE(data_entrada_fisica, ''),
+                           COALESCE(situacao_custodia, ''),
+                           data_encerramento_administrativo
+                    FROM acompanhamento_os
+                    """
+                )
+                for _acc in cursor.fetchall():
+                    acompanhamentos[int(_acc[0] or 0)] = _acc
+            except Exception:
+                acompanhamentos = {}
+
+            eventos_reprovacao = {}
+            try:
+                cursor.execute(
+                    """
+                    SELECT os_id, MAX(data_hora) FROM historico_os
+                    WHERE UPPER(COALESCE(acao, '')) = 'REPROVACAO'
+                    GROUP BY os_id
+                    """
+                )
+                for _ev in cursor.fetchall():
+                    eventos_reprovacao[int(_ev[0] or 0)] = str(_ev[1] or "")
+            except Exception:
+                eventos_reprovacao = {}
+
+            eventos_finalizacao = {}
+            try:
+                cursor.execute(
+                    """
+                    SELECT os_id, MAX(data_hora) FROM historico_os
+                    WHERE UPPER(COALESCE(acao, '')) = 'FINALIZACAO'
+                    GROUP BY os_id
+                    """
+                )
+                for _ev in cursor.fetchall():
+                    eventos_finalizacao[int(_ev[0] or 0)] = str(_ev[1] or "")
+            except Exception:
+                eventos_finalizacao = {}
 
         for row in rows:
             os_id = int(row[0] or 0)
@@ -1394,10 +1445,29 @@ def listar_os_rejeitados_abandono_dashboard(
             data_finalizacao = str(row[8] or "").strip()
             data_entrega = str(row[9] or "").strip()
 
-            if status_entrega == "ENTREGUE" or (data_entrega and data_entrega.upper() != "VAZIO"):
+            if status_entrega in ("ENTREGUE", "DEVOLVIDA") or (data_entrega and data_entrega.upper() != "VAZIO"):
                 continue
 
-            dt_ref = _parse_data_br_flex_db(data_finalizacao) or _parse_data_br_flex_db(data_base)
+            _acc = acompanhamentos.get(os_id)
+            if _acc and (
+                str(_acc[2] or "").strip().lower() == "saida_registrada"
+                or str(_acc[3] or "").strip()
+            ):
+                continue
+
+            # Referência real do início da contagem (Fase 6K): nunca a data
+            # de emissão (`data`). REPROVADO usa a reprovação real;
+            # ABANDONO usa a finalização real. Sem evento real, não exibe.
+            if status in ("REPROVADO", "REPROVADA"):
+                dt_ref = _parse_data_br_flex_db(str(_acc[1] or "").strip()) if _acc else None
+                if dt_ref is None:
+                    dt_ref = _parse_data_br_flex_db(eventos_reprovacao.get(os_id, ""))
+            else:
+                dt_ref = _parse_data_br_flex_db(data_finalizacao)
+                if dt_ref is None:
+                    dt_ref = _parse_data_br_flex_db(eventos_finalizacao.get(os_id, ""))
+                if dt_ref is None and _acc:
+                    dt_ref = _parse_data_br_flex_db(str(_acc[1] or "").strip())
             if dt_ref is None:
                 continue
 
@@ -1464,6 +1534,8 @@ def _normalizar_sha256_atualizacao(valor: str) -> str:
 
 def obter_info_nova_versao() -> dict:
     """Obtém dados da versão remota (GitHub Releases/Tags + fallback manifesto)."""
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return {"erro": "Consulta de atualização desativada no modo de auditoria visual."}
     # Limpeza agressiva da URL para evitar caracteres de controle e prefixos indesejados.
     url_raw = str(URL_CHECK_VERSAO or "").strip()
     match = re.search(r'https?://[^\s]+', url_raw)
@@ -1958,6 +2030,8 @@ def validar_licenca_remota(url_licencas: str, chave_licenca: str) -> tuple[bool,
       }
     }
     """
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return False, "Validação remota desativada no modo de auditoria visual.", ""
     url = str(url_licencas or "").strip()
     chave = str(chave_licenca or "").strip()
     if not url or not chave:
@@ -2046,6 +2120,8 @@ def _token_google_drive_usuario_path() -> str:
 
 
 def _token_google_drive_usuario_paths() -> list[str]:
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return []
     pasta_oauth = _diretorio_oauth_usuario()
     candidatos = [
         _token_google_drive_usuario_path(),
@@ -2080,6 +2156,8 @@ def _salvar_token_google_drive_usuario(creds) -> None:
 
 
 def _client_secret_google_path() -> str:
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return ""
     caminho_env = str(os.environ.get("OFP_GOOGLE_OAUTH_CLIENT_SECRET", "") or "").strip()
     if caminho_env and os.path.exists(caminho_env):
         return os.path.abspath(caminho_env)
@@ -2235,6 +2313,14 @@ def conectar_google_drive_usuario(login_hint: str = "", timeout: int | None = No
         about = service.about().get(fields="user(emailAddress,displayName)").execute()
         user = about.get("user", {}) if isinstance(about, dict) else {}
         email = str(user.get("emailAddress") or "").strip().lower()
+        try:
+            salvar_email_backup_nuvem(email)
+        except Exception:
+            pass
+        try:
+            agendar_sincronizacao_email_oficina_central()
+        except Exception:
+            pass
         return True, "Conexão OAuth2 com Google Drive concluída.", email
     except Exception as e:
         # Tenta extrair o código de status HTTP ou erro interno do Google
@@ -3601,6 +3687,7 @@ def inicializar_banco():
             preco_custo REAL DEFAULT 0,
             preco_venda REAL DEFAULT 0,
             estoque INTEGER DEFAULT 0,
+            ncm VARCHAR(8),
             compatibilidade TEXT,
             quantidade_minima INTEGER DEFAULT 3
         )
@@ -3608,6 +3695,8 @@ def inicializar_banco():
 
     cursor.execute("PRAGMA table_info(produtos)")
     colunas_produtos = [row[1] for row in cursor.fetchall()]
+    if 'ncm' not in colunas_produtos:
+        cursor.execute("ALTER TABLE produtos ADD COLUMN ncm VARCHAR(8)")
     if 'compatibilidade' not in colunas_produtos:
         cursor.execute("ALTER TABLE produtos ADD COLUMN compatibilidade TEXT")
     if 'quantidade_minima' not in colunas_produtos:
@@ -3732,7 +3821,8 @@ def inicializar_banco():
             telefone_oficina TEXT,
             chave_pix TEXT,
             logo_path TEXT,
-            logo_patrocinador_path TEXT
+            logo_patrocinador_path TEXT,
+            modalidade_emissao TEXT DEFAULT 'portais'
         )
     """)
     cursor.execute("PRAGMA table_info(dados_oficina)")
@@ -3741,12 +3831,14 @@ def inicializar_banco():
         cursor.execute("ALTER TABLE dados_oficina ADD COLUMN logo_patrocinador_path TEXT")
     if 'cnpj_oficina' not in colunas_oficina:
         cursor.execute("ALTER TABLE dados_oficina ADD COLUMN cnpj_oficina TEXT")
+    if 'modalidade_emissao' not in colunas_oficina:
+        cursor.execute("ALTER TABLE dados_oficina ADD COLUMN modalidade_emissao TEXT DEFAULT 'portais'")
     cursor.execute(
         """
         INSERT OR IGNORE INTO dados_oficina
-            (id, nome_oficina, cnpj_oficina, endereco_oficina, telefone_oficina, chave_pix, logo_path, logo_patrocinador_path)
+            (id, nome_oficina, cnpj_oficina, endereco_oficina, telefone_oficina, chave_pix, logo_path, logo_patrocinador_path, modalidade_emissao)
         VALUES
-            (1, '', '', '', '', '', '', '')
+            (1, '', '', '', '', '', '', '', 'portais')
         """
     )
 
@@ -3761,6 +3853,13 @@ def inicializar_banco():
             valor_total REAL
         )
     """)
+
+    from core.acompanhamento_os_service import garantir_tabelas_acompanhamento
+
+    garantir_tabelas_acompanhamento(cursor)
+
+    from migracao_fiscal_central_2027 import executar_migracao_fiscal_central
+    executar_migracao_fiscal_central(CAMINHO_BANCO, conn)
 
     conn.commit()
     conn.close()
@@ -3809,19 +3908,85 @@ def _assinar_payload(payload_b64: str) -> str:
     return assinatura[:20].upper()
 
 
+def _obter_machine_guid_windows() -> str:
+    """Obtém o MachineGuid do Windows (estável entre reinicializações).
+
+    O MachineGuid (HKLM\\SOFTWARE\\Microsoft\\Cryptography) é gerado na
+    instalação do Windows e não muda entre reinicializações ou atualizações
+    do aplicativo, ao contrário de uuid.getnode() que pode retornar valores
+    não-determinísticos em algumas configurações de rede.
+    """
+    if sys.platform != "win32":
+        return ""
+    try:
+        import winreg  # type: ignore
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Cryptography",
+        ) as key:
+            guid, _tipo = winreg.QueryValueEx(key, "MachineGuid")
+        guid_str = str(guid or "").strip()
+        if guid_str:
+            return guid_str
+    except Exception:
+        pass
+    return ""
+
+
+def _obter_instalacao_id_persistente() -> str:
+    """Obtém ou cria um identificador de instalação persistente em arquivo.
+
+    Usado como fallback estável quando o MachineGuid do Windows não está
+    disponível (sem permissão no Registro ou não-Windows). O identificador
+    é gravado em ``DIRETORIO_DADOS/licensing/installation_id`` e reutilizado
+    entre execuções, evitando o problema de não-determinismo do
+    uuid.getnode().
+    """
+    try:
+        from licensing import LicenseStorage
+        storage = LicenseStorage(_caminho_dados_licenca())
+        storage.ensure()
+        caminho_id = storage.installation_path
+        if caminho_id.exists():
+            valor = str(caminho_id.read_text(encoding="utf-8").strip())
+            if valor:
+                return valor
+        novo_id = str(uuid.uuid4())
+        caminho_id.write_text(novo_id + "\n", encoding="utf-8")
+        return novo_id
+    except Exception:
+        return ""
+
+
 def obter_hardware_id() -> str:
     """Retorna identificador estável da máquina para proteção da licença.
 
-    Implementação portátil: não usa Registro do Windows nem grava ID em AppData.
-    Gera um identificador determinístico em memória com dados locais disponíveis.
+    Prioridade:
+    1. MachineGuid do Windows (estável entre reinicializações).
+    2. Identificador persistente gravado em arquivo (estável entre execuções).
+    3. Fallback para uuid.getnode() + platform.node() (último recurso).
+
+    Máquinas clonadas com o mesmo MachineGuid compartilharão a mesma
+    identidade, conforme as regras oficiais de licenciamento do FRS.
     """
     _partes: list[str] = []
+    guid = _obter_machine_guid_windows()
+    if guid:
+        _partes.append(f"MACHINEGUID:{guid}")
+    else:
+        inst_id = _obter_instalacao_id_persistente()
+        if inst_id:
+            _partes.append(f"INSTALLATION_ID:{inst_id}")
     try:
-        _partes.append(str(uuid.getnode()))
+        _node = str(uuid.getnode())
+        if _node and _node != "0":
+            _partes.append(f"NODE:{_node}")
     except Exception:
         pass
     try:
-        _partes.append(platform.node())
+        _host = platform.node()
+        if _host:
+            _partes.append(f"HOST:{_host}")
     except Exception:
         pass
     _base = "|".join([p for p in _partes if p]) or str(uuid.uuid4())
@@ -4851,6 +5016,9 @@ def ativar_licenca(chave: str):
 
 EMAIL_LICENCA_PERMANENTE = "frscomercial6@gmail.com"
 
+_CENTRAL_EMAIL_SINCRONIZADO = "central_email_sincronizado"
+_CENTRAL_EMAIL_PENDENTE = "central_email_pendente"
+
 
 def _email_pertence_licenca_permanente(email: str = "") -> bool:
     """E-mail institucional com licença permanente — nunca bloqueado (desktop/APK)."""
@@ -4880,6 +5048,177 @@ def _registrar_licenca_permanente_local(email: str) -> None:
             conn.commit()
     except Exception:
         pass
+
+
+#: Tempo de vida do cache de validação de licença (24 horas).
+_LICENCA_CACHE_TTL_SEGUNDOS = 24 * 60 * 60
+
+
+def _cache_validacao_licenca(tipo: str, validade: str, cliente: str, chave: str, license_id: str | None = None) -> None:
+    """Armazena o resultado da última validação bem-sucedida da licença.
+
+    O cache permite que o aplicativo reconheça uma licença previamente
+    ativada mesmo quando a validação do arquivo falha temporariamente
+    (ex: problema de binding de máquina, arquivo inacessível).
+    """
+    try:
+        agora_iso = datetime.now(timezone.utc).isoformat()
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                ("licenca_cache_tipo", str(tipo or "").strip().upper()),
+            )
+            cursor.execute(
+                "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                ("licenca_cache_validade", str(validade or "").strip()),
+            )
+            cursor.execute(
+                "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                ("licenca_cache_cliente", str(cliente or "").strip()),
+            )
+            cursor.execute(
+                "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                ("licenca_cache_chave", str(chave or "").strip()),
+            )
+            cursor.execute(
+                "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                ("licenca_cache_license_id", str(license_id or "").strip()),
+            )
+            cursor.execute(
+                "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                ("licenca_cache_timestamp", agora_iso),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _ler_cache_validacao_licenca() -> dict | None:
+    """Lê o cache de validação de licença, se ainda estiver dentro do TTL.
+
+    Retorna None se não houver cache ou se estiver expirado.
+    """
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT valor FROM configuracoes WHERE chave = 'licenca_cache_timestamp'"
+            )
+            row = cursor.fetchone()
+            if not row or not row[0]:
+                return None
+            ts_str = str(row[0]).strip()
+            try:
+                ts = datetime.fromisoformat(ts_str)
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+            except Exception:
+                return None
+            agora = datetime.now(timezone.utc)
+            if (agora - ts).total_seconds() > _LICENCA_CACHE_TTL_SEGUNDOS:
+                return None
+
+            cursor.execute(
+                "SELECT valor FROM configuracoes WHERE chave = 'licenca_cache_tipo'"
+            )
+            r_tipo = cursor.fetchone()
+            cursor.execute(
+                "SELECT valor FROM configuracoes WHERE chave = 'licenca_cache_validade'"
+            )
+            r_validade = cursor.fetchone()
+            cursor.execute(
+                "SELECT valor FROM configuracoes WHERE chave = 'licenca_cache_cliente'"
+            )
+            r_cliente = cursor.fetchone()
+            cursor.execute(
+                "SELECT valor FROM configuracoes WHERE chave = 'licenca_cache_chave'"
+            )
+            r_chave = cursor.fetchone()
+            cursor.execute(
+                "SELECT valor FROM configuracoes WHERE chave = 'licenca_cache_license_id'"
+            )
+            r_license_id = cursor.fetchone()
+
+            return {
+                "tipo": str(r_tipo[0] if r_tipo else "").strip().upper(),
+                "validade": str(r_validade[0] if r_validade else "").strip(),
+                "cliente": str(r_cliente[0] if r_cliente else "").strip(),
+                "chave": str(r_chave[0] if r_chave else "").strip(),
+                "license_id": str(r_license_id[0] if r_license_id else "").strip(),
+            }
+    except Exception:
+        return None
+
+
+def _licenca_ja_ativada_historico() -> bool:
+    """Verifica se já houve ativação de licença nesta instalação."""
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT valor FROM configuracoes WHERE chave = 'licenca_ja_ativada'")
+            row = cursor.fetchone()
+            if row and row[0]:
+                return str(row[0]).strip() in {"1", "TRUE", "True", "SIM", "sim"}
+    except Exception:
+        pass
+    return False
+
+
+def _arquivo_licenca_existe() -> bool:
+    """Verifica se existe algum arquivo de licença (JSON ou chave externa)."""
+    try:
+        from licensing import LicenseStorage
+        lic_path = LicenseStorage(_caminho_dados_licenca()).license_path
+        if lic_path.exists():
+            return True
+    except Exception:
+        pass
+    for caminho in _caminhos_licenca_externa():
+        if os.path.exists(caminho):
+            return True
+    return False
+
+
+def _cache_valido_para_restauracao(cache: dict) -> bool:
+    """Verifica se a licença em cache ainda é válida para restauração.
+
+    Regras:
+    - Validade PERMANENTE ou 9999-*: nunca expira.
+    - Validade em formato ISO: deve ser data futura ou atual.
+    - Se houver license_id, a licença não pode estar revogada.
+    """
+    try:
+        validade = str(cache.get("validade") or "").strip().upper()
+        # Permanente nunca expira
+        if validade == "PERMANENTE" or validade.startswith("9999-"):
+            nao_expirou = True
+        else:
+            try:
+                data_validade = date.fromisoformat(validade[:10])
+                nao_expirou = date.today() <= data_validade
+            except ValueError:
+                nao_expirou = False
+        if not nao_expirou:
+            return False
+
+        # Verifica revogacao se houver license_id
+        license_id = str(cache.get("license_id") or "").strip()
+        if license_id:
+            try:
+                from licensing import LicenseStorage
+                from licensing.revocation import RevocationStore
+                storage = LicenseStorage(_caminho_dados_licenca())
+                if RevocationStore(storage).is_revoked(license_id):
+                    return False
+            except Exception:
+                # Em caso de erro na verificacao de revogacao, nao arrisca:
+                # nega a restauracao do cache.
+                return False
+
+        return True
+    except Exception:
+        return False
 
 
 def obter_status_licenca():
@@ -4935,6 +5274,10 @@ def obter_status_licenca():
             except Exception:
                 pass
 
+            _cache_validacao_licenca(
+                tipo, validade, cliente, chave,
+                license_id=str((payload_chave or {}).get("license_id") or ""),
+            )
             return True, "Licença válida.", cliente, validade
 
     uid = str(obter_user_id_token_padrao() or "").strip().lower()
@@ -4945,6 +5288,22 @@ def obter_status_licenca():
         return True, "Licença permanente institucional ativa.", uid, "PERMANENTE"
 
     if not uid:
+        # Antes de falhar, verifica se há cache de validação prévia
+        # e o arquivo de licença ainda existe (evita downgrade para Trial
+        # quando a validação do arquivo falha temporariamente).
+        cache = _ler_cache_validacao_licenca()
+        if (
+            cache
+            and _arquivo_licenca_existe()
+            and _licenca_ja_ativada_historico()
+            and _cache_valido_para_restauracao(cache)
+        ):
+            return (
+                True,
+                f"Licença restaurada por cache ({cache['tipo']}).",
+                cache["cliente"],
+                cache["validade"],
+            )
         return False, "Licença inativa", "", "SEM_TOKEN"
 
     token = ""
@@ -4980,11 +5339,37 @@ def obter_status_licenca():
             token = ""
 
     if not token:
+        cache = _ler_cache_validacao_licenca()
+        if (
+            cache
+            and _arquivo_licenca_existe()
+            and _licenca_ja_ativada_historico()
+            and _cache_valido_para_restauracao(cache)
+        ):
+            return (
+                True,
+                f"Licença restaurada por cache ({cache['tipo']}).",
+                cache["cliente"],
+                cache["validade"],
+            )
         return False, "Licença inativa", uid, "SEM_TOKEN"
 
     ok, _msg_token, payload = validar_token_acesso(token, user_id_esperado=uid)
     if not ok:
         validade_payload = str((payload or {}).get("exp") or "INVALIDA").strip() if isinstance(payload, dict) else "INVALIDA"
+        cache = _ler_cache_validacao_licenca()
+        if (
+            cache
+            and _arquivo_licenca_existe()
+            and _licenca_ja_ativada_historico()
+            and _cache_valido_para_restauracao(cache)
+        ):
+            return (
+                True,
+                f"Licença restaurada por cache ({cache['tipo']}).",
+                cache["cliente"],
+                cache["validade"],
+            )
         return False, "Licença inativa", uid, validade_payload
 
     validade = str((payload or {}).get("exp") or "ATIVA").strip() if isinstance(payload, dict) else "ATIVA"
@@ -5015,23 +5400,291 @@ def obter_status_licenca():
     return True, "Token de acesso válido.", uid, validade
 
 
+#: URL oficial do backend Central já utilizado pelo projeto.
+URL_CENTRAL_OFICIAL = "https://oficina-pesca-updates2-4.onrender.com"
+
+
+def _url_central_eh_placeholder(url: str) -> bool:
+    """True para URLs de fixture/dev que nunca devem ser usadas como produção."""
+    valor = str(url or "").strip().lower()
+    if not valor:
+        return True
+    if "example.test" in valor or "example.com" in valor:
+        return True
+    return valor.endswith(".test") or ".test/" in valor or ".test:" in valor
+
+
+def _resolver_base_url_central(url_identidade: str) -> str:
+    """URL base da Central: identidade > env dev > config.cfg válido > oficial."""
+    url_env = str(os.environ.get("OFP_CENTRAL_URL", "") or "").strip()
+    if url_env:
+        return url_env.rstrip("/")
+    url_identidade = str(url_identidade or "").strip()
+    if url_identidade:
+        return url_identidade.rstrip("/")
+    try:
+        url_cfg = str(
+            _ler_cfg().get("central", "base_url", fallback="") or ""
+        ).strip()
+    except Exception:
+        url_cfg = ""
+    if url_cfg and not _url_central_eh_placeholder(url_cfg):
+        return url_cfg.rstrip("/")
+    return URL_CENTRAL_OFICIAL
+
+
+def _dados_central_de_cfg() -> dict:
+    """Lê credenciais centrais de config.cfg como fallback."""
+    try:
+        cfg = _ler_cfg()
+        if not cfg.has_section("central"):
+            return {}
+        return {
+            "base_url": str(cfg.get("central", "base_url", fallback="") or "").strip(),
+            "installation_public_id": str(
+                cfg.get("central", "identificador_publico", fallback="") or ""
+            ).strip(),
+            "installation_credential": str(
+                cfg.get("central", "credencial_instalacao", fallback="") or ""
+            ).strip(),
+            "device_fingerprint": str(
+                cfg.get("central", "device_fingerprint", fallback="") or ""
+            ).strip(),
+            "session_version": str(
+                cfg.get("central", "session_version", fallback="1") or "1"
+            ).strip(),
+        }
+    except Exception:
+        return {}
+
+
+def obter_configuracao_central_desktop() -> dict:
+    """Lê a configuração central do desktop a partir de central_identity.json.
+
+    A URL base nunca fica vazia: sem identidade provisionada, usa a URL
+    oficial da Central (override de desenvolvimento via OFP_CENTRAL_URL ou
+    config.cfg válido é preservado; placeholders de fixture são ignorados).
+    Quando central_identity.json não existe, recai sobre config.cfg.
+    """
+    import json as _json
+
+    dados = {}
+    caminho = os.path.join(DIRETORIO_DADOS, "central_identity.json")
+    try:
+        with open(caminho, "r", encoding="utf-8") as f:
+            dados = _json.load(f)
+        if not isinstance(dados, dict):
+            dados = {}
+    except Exception:
+        dados = {}
+
+    if not dados.get("installation_public_id") or not dados.get("installation_credential"):
+        dados_cfg = _dados_central_de_cfg()
+        for chave in (
+            "base_url",
+            "installation_public_id",
+            "installation_credential",
+            "device_fingerprint",
+            "session_version",
+        ):
+            if not dados.get(chave) and dados_cfg.get(chave):
+                dados[chave] = dados_cfg[chave]
+
+    try:
+        session_version = int(dados.get("session_version", 1) or 1)
+    except Exception:
+        session_version = 1
+    return {
+        "base_url": _resolver_base_url_central(
+            str(dados.get("base_url", "") or "")
+        ),
+        "installation_public_id": str(dados.get("installation_public_id", "") or "").strip(),
+        "installation_credential": str(dados.get("installation_credential", "") or "").strip(),
+        "device_fingerprint": str(dados.get("device_fingerprint", "") or "").strip(),
+        "session_version": session_version,
+    }
+
+
+def salvar_configuracao_central_desktop(
+    base_url: str,
+    identificador_publico: str,
+    credencial_instalacao: str,
+    session_version: int = 1,
+) -> tuple[bool, str]:
+    """Salva a configuração central do desktop (apenas URLs https válidas)."""
+    import json as _json
+
+    base_url = str(base_url or "").strip()
+    if not base_url:
+        return False, "URL da Central não informada."
+    if not base_url.startswith("https://"):
+        return False, "A URL da Central deve usar HTTPS."
+    if "localhost" in base_url or "127.0.0.1" in base_url:
+        return False, "URL de localhost não é permitida para a Central."
+
+    identificador_publico = str(identificador_publico or "").strip()
+    credencial_instalacao = str(credencial_instalacao or "").strip()
+    if not identificador_publico or not credencial_instalacao:
+        return False, "Identificador público e credencial são obrigatórios."
+
+    cfg_path = os.path.join(DIRETORIO_ATUAL, "config.cfg")
+    cfg = _ler_cfg()
+    if not cfg.has_section("central"):
+        cfg.add_section("central")
+    cfg.set("central", "base_url", base_url)
+    cfg.set("central", "identificador_publico", identificador_publico)
+    cfg.set("central", "credencial_instalacao", credencial_instalacao)
+    cfg.set("central", "session_version", str(int(session_version or 1)))
+
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        cfg.write(f)
+
+    caminho_identity = os.path.join(DIRETORIO_DADOS, "central_identity.json")
+    identidade = {
+        "base_url": base_url,
+        "installation_public_id": identificador_publico,
+        "installation_credential": credencial_instalacao,
+        "device_fingerprint": obter_chave_instalacao(),
+        "session_version": int(session_version or 1),
+    }
+    with open(caminho_identity, "w", encoding="utf-8") as f:
+        _json.dump(identidade, f, ensure_ascii=False, indent=2)
+
+    return True, "Configuração central salva com sucesso."
+
+
+def sincronizar_email_oficina_central(central_client=None) -> dict:
+    """Sincroniza o e-mail da oficina com a Central API.
+
+    Fluxo:
+    1. Obtém o e-mail de backup da nuvem.
+    2. Se não houver e-mail, retorna pendente com EMAIL_NAO_CADASTRADO.
+    3. Verifica a licença local. Se inativa, retorna LICENCA_LOCAL_INATIVA.
+    4. Verifica idempotência via banco local. Se já sincronizado, retorna JA_SINCRONIZADO.
+    5. Chama central_client.synchronize_office_email(email).
+    6. Em caso de falha, armazena como pendente e retorna CENTRAL_INDISPONIVEL.
+    7. Em caso de sucesso, marca como sincronizado e retorna SINCRONIZADO.
+    """
+    email = str(obter_email_backup_nuvem() or "").strip().lower()
+    if not email:
+        return {"ok": False, "pendente": True, "motivo": "EMAIL_NAO_CADASTRADO"}
+
+    try:
+        licenca_ativa, _msg_licenca, _cliente, _validade = obter_status_licenca()
+    except Exception:
+        licenca_ativa = False
+
+    if not licenca_ativa:
+        return {"ok": False, "pendente": True, "motivo": "LICENCA_LOCAL_INATIVA"}
+
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT valor FROM configuracoes WHERE chave = ?",
+                (_CENTRAL_EMAIL_SINCRONIZADO,),
+            )
+            row = cursor.fetchone()
+            if row and str(row[0] or "").strip().lower() == email:
+                return {"ok": True, "pendente": False, "motivo": "JA_SINCRONIZADO"}
+    except Exception:
+        pass
+
+    if central_client is None:
+        return {"ok": False, "pendente": True, "motivo": "CENTRAL_CLIENT_NAO_CONFIGURADO"}
+
+    try:
+        central_client.synchronize_office_email(email)
+    except Exception:
+        try:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                    (_CENTRAL_EMAIL_PENDENTE, email),
+                )
+                conn.commit()
+        except Exception:
+            pass
+        return {"ok": False, "pendente": True, "motivo": "CENTRAL_INDISPONIVEL"}
+
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                (_CENTRAL_EMAIL_SINCRONIZADO, email),
+            )
+            cursor.execute(
+                "INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)",
+                (_CENTRAL_EMAIL_PENDENTE, ""),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+    return {"ok": True, "pendente": False, "motivo": "SINCRONIZADO"}
+
+
+def agendar_sincronizacao_email_oficina_central() -> dict:
+    """Agenda/dispara a sincronização de e-mail da oficina com a Central."""
+    try:
+        from core.central.client import CentralClient
+
+        cfg = obter_configuracao_central_desktop()
+        client = CentralClient(
+            base_url=cfg.get("base_url", ""),
+            token=cfg.get("installation_credential", ""),
+        )
+        return sincronizar_email_oficina_central(central_client=client)
+    except Exception:
+        return {"ok": False, "pendente": True, "motivo": "CENTRAL_NAO_CONFIGURADA"}
+
+
 def obter_status_acesso_centralizado() -> dict:
     """Avalia acesso final: licença ativa OU trial válido (15 dias)."""
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return {
+            "ativa": True,
+            "bloqueada": False,
+            "licenca_ativa": False,
+            "trial_ativo": False,
+            "mensagem": "Modo de auditoria visual",
+            "cliente": "DADOS FICTÍCIOS",
+            "validade": "LOCAL",
+            "tipo": "AUDITORIA VISUAL",
+            "dias_trial_restantes": 0,
+            "data_limite_trial": "",
+            "validacao_remota_ok": False,
+            "validacao_remota_msg": "Validação remota desativada.",
+        }
     licenca_ativa, msg_licenca, cliente_licenca, validade_licenca = obter_status_licenca()
     trial_ativo = False
     dias_trial_restantes = 0
     data_limite_trial = ""
 
     if not licenca_ativa:
-        try:
-            trial_ativo, dias_trial_restantes, data_limite_trial = obter_status_trial()
-            trial_ativo = bool(trial_ativo)
-            dias_trial_restantes = int(dias_trial_restantes or 0)
-            data_limite_trial = str(data_limite_trial or "").strip()
-        except Exception:
+        # Proteção contra downgrade indevido: se já houve ativação de licença
+        # nesta instalação e o arquivo de licença ainda existe, não ativa
+        # automaticamente o Trial. Isso evita que falhas temporárias de
+        # validação (ex: binding de máquina, arquivo inacessível) sejam
+        # interpretadas como ausência de licença.
+        ja_ativada = _licenca_ja_ativada_historico()
+        arquivo_existe = _arquivo_licenca_existe()
+        if ja_ativada and arquivo_existe:
             trial_ativo = False
             dias_trial_restantes = 0
             data_limite_trial = ""
+        else:
+            try:
+                trial_ativo, dias_trial_restantes, data_limite_trial = obter_status_trial()
+                trial_ativo = bool(trial_ativo)
+                dias_trial_restantes = int(dias_trial_restantes or 0)
+                data_limite_trial = str(data_limite_trial or "").strip()
+            except Exception:
+                trial_ativo = False
+                dias_trial_restantes = 0
+                data_limite_trial = ""
 
     acesso_liberado = bool(licenca_ativa or trial_ativo)
     bloqueada = not acesso_liberado
@@ -5059,6 +5712,72 @@ def obter_status_acesso_centralizado() -> dict:
         "data_limite_trial": data_limite_trial,
         "validacao_remota_ok": True,
         "validacao_remota_msg": "",
+    }
+
+
+def obter_status_acesso_centralizado_rapido(allow_sync_fallback: bool = True) -> dict:
+    """Retorna o status de acesso usando cache em memória curto.
+
+    A validação custosa (identidade de máquina) roda em worker separado.
+    Se ainda não existe resultado e ``allow_sync_fallback`` for True, executa
+    uma única validação síncrona para primeiras chamadas (ex.: botão de
+    logística). Após resultado negativo/falho, não há fallback para o cache
+    de 24h do banco.
+    """
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return {
+            "ativa": True,
+            "bloqueada": False,
+            "licenca_ativa": False,
+            "trial_ativo": False,
+            "mensagem": "Modo de auditoria visual",
+            "cliente": "DADOS FICTÍCIOS",
+            "validade": "LOCAL",
+            "tipo": "AUDITORIA VISUAL",
+            "dias_trial_restantes": 0,
+            "data_limite_trial": "",
+            "validacao_remota_ok": False,
+            "validacao_remota_msg": "Validação remota desativada.",
+        }
+
+    try:
+        from licensing.async_validation import get_license_status_service
+
+        service = get_license_status_service()
+        service.submit_status()
+        snapshot = service.get_status()
+        if snapshot is not None:
+            return snapshot.as_dict()
+
+        if allow_sync_fallback:
+            chave = ""
+            try:
+                chave = service.current_key()
+            except Exception:
+                chave = ""
+            if not chave or not service.has_validation(chave):
+                resultado = obter_status_acesso_centralizado()
+                try:
+                    service.remember_sync(resultado, chave or "")
+                except Exception:
+                    pass
+                return resultado
+    except Exception:
+        pass
+
+    return {
+        "ativa": False,
+        "bloqueada": True,
+        "licenca_ativa": False,
+        "trial_ativo": False,
+        "mensagem": "Verificando licença...",
+        "cliente": "",
+        "validade": "",
+        "tipo": "VERIFICANDO",
+        "dias_trial_restantes": 0,
+        "data_limite_trial": "",
+        "validacao_remota_ok": False,
+        "validacao_remota_msg": "Verificando licença...",
     }
 
 
@@ -5206,6 +5925,8 @@ def obter_status_trial():
 
 
 def sincronizar_licenca_com_supabase(email_nuvem, tipo_licenca):
+    if os.environ.get("OFP_VISUAL_AUDIT") == "1":
+        return False, "Supabase desativado no modo de auditoria visual."
     url = os.environ.get("SUPABASE_URL", "")
     key = os.environ.get("SUPABASE_KEY", "")
 

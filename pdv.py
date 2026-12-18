@@ -1,27 +1,36 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 import os
 import json
 import math
 import queue
 import tempfile
 import threading
+import uuid
 import unicodedata
 import tkinter as tk
 from copy import deepcopy
+from typing import Any
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from xml.dom import minidom
-from xml.etree import ElementTree as ET
 
 import customtkinter as ctk
 import rede_validacao
 
 from config import CAMINHO_BANCO, get_db_connection
-from configuracao_fiscal import tentar_enviar_venda, consultar_nota_fiscal, imprimir_danfe_fiscal, verificar_status_motor_fiscal
+from configuracao_fiscal import (
+    tentar_enviar_venda,
+    consultar_nota_fiscal,
+    imprimir_danfe_fiscal,
+    verificar_status_motor_fiscal,
+    carregar_configuracao_fiscal,
+    validar_prerequisitos_documento_nfe,
+    _obter_estabelecimento_ativo_para_venda,
+)
+from central_notas_fiscais import abrir_central_notas_fiscais
 from core.i18n import t
-from dados_oficina import obter_dados_oficina
+from dados_oficina import obter_dados_oficina, obter_modalidade_emissao, abrir_portal_oficial
 from validador_fiscal import (
     obter_cliente_por_id,
     obter_cliente_por_nome_telefone,
@@ -81,6 +90,42 @@ def _to_float(valor):
 
 def _fmt_moeda(valor):
     return f"R$ {float(valor or 0):.2f}".replace(".", ",")
+
+
+def _retorno_nfe_autorizada(retorno):
+    """Aceita sucesso fiscal somente com autorização SEFAZ e protocolo explícitos."""
+    if not isinstance(retorno, dict):
+        return False
+
+    fontes = [retorno]
+    for chave in ("monitor", "acbr_call"):
+        aninhado = retorno.get(chave)
+        if isinstance(aninhado, dict):
+            fontes.append(aninhado)
+
+    campos = {}
+    textos = []
+    for fonte in fontes:
+        for chave, valor in fonte.items():
+            campos[str(chave).strip().lower()] = valor
+            if isinstance(valor, str):
+                textos.append(valor)
+
+    resposta = "\n".join(textos)
+
+    def obter(nome):
+        valor = campos.get(nome.lower())
+        if valor not in (None, ""):
+            return str(valor).strip()
+        import re
+
+        encontrado = re.search(rf"(?im)\b{re.escape(nome)}\s*=\s*([^\s\]]+)", resposta)
+        return encontrado.group(1).strip('"\'') if encontrado else ""
+
+    cstat = obter("cStat")
+    protocolo = obter("nProt") or obter("protocolo")
+    return cstat in {"100", "150"} and bool(protocolo)
+
 
 def _valor_monetario(valor):
     return Decimal(str(valor or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -161,8 +206,21 @@ class FrmPDV(ctk.CTkToplevel):
         self._busca_direta_polling = False
         self._fila_busca_direta = queue.Queue()
         self._pdv_timers = set()
-        self._auto_impressao = ctk.BooleanVar(value=True)
         self._finalizando_venda = False
+        self._operacao_venda_id = uuid.uuid4().hex
+        self._frete_cobrado = 0.0
+        self._frete_modalidade = "RETIRADA"
+        self._frete_envio_id = None
+        self._frete_cotacao = None
+        self._frete_operation_id = None
+        self._frete_contexto = None
+        self._frete_context_hash = ""
+        self._frete_cliente = None
+        self._frete_destinatario = None
+        self._frete_claim_owner = uuid.uuid4().hex
+        self._frete_claim_token = ""
+        self._frete_claim_version = 0
+        self._recuperar_frete_pdv()
 
         self._garantir_tabelas_pdv()
         self._carregar_colunas_produtos()
@@ -305,6 +363,12 @@ class FrmPDV(ctk.CTkToplevel):
                 cur.execute("ALTER TABLE pdv_vendas ADD COLUMN fiscal_retorno_json TEXT")
             if "fiscal_atualizado_em" not in cols_pdv_vendas:
                 cur.execute("ALTER TABLE pdv_vendas ADD COLUMN fiscal_atualizado_em TEXT")
+            if "frete" not in cols_pdv_vendas:
+                cur.execute("ALTER TABLE pdv_vendas ADD COLUMN frete REAL DEFAULT 0")
+            if "frete_modalidade" not in cols_pdv_vendas:
+                cur.execute("ALTER TABLE pdv_vendas ADD COLUMN frete_modalidade TEXT")
+            if "frete_envio_id" not in cols_pdv_vendas:
+                cur.execute("ALTER TABLE pdv_vendas ADD COLUMN frete_envio_id INTEGER")
 
             garantir_estrutura_reforma_tributaria(cur)
 
@@ -409,9 +473,11 @@ class FrmPDV(ctk.CTkToplevel):
     def _montar_interface(self):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=0)
-        self.grid_rowconfigure(1, weight=1)
-        self.grid_rowconfigure(2, weight=0)
+        self.grid_rowconfigure(1, weight=0)
+        self.grid_rowconfigure(2, weight=1)
+        self.grid_rowconfigure(3, weight=0)
 
+        # ---------- TOPO: entrada de item ----------
         topo = ctk.CTkFrame(self, fg_color="#0d1b2a", corner_radius=8)
         topo.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 4))
         topo.grid_columnconfigure(2, weight=1)
@@ -480,8 +546,96 @@ class FrmPDV(ctk.CTkToplevel):
         self.ent_item_nome = None
         self.ent_item_valor = None
 
+        # ---------- BARRA DE AÇÕES PRINCIPAIS (parte superior) ----------
+        acoes_principais = ctk.CTkFrame(self, fg_color="#0d1b2a", corner_radius=8)
+        acoes_principais.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 6))
+        for i in range(7):
+            acoes_principais.grid_columnconfigure(i, weight=1, uniform="acao_pdv")
+
+        self.btn_limpar_venda = ctk.CTkButton(
+            acoes_principais,
+            text=t("ui_limpar_f2"),
+            height=34,
+            font=("Arial", 11, "bold"),
+            fg_color="#64748b",
+            hover_color="#475569",
+            command=self._limpar_venda,
+        )
+        self.btn_limpar_venda.grid(row=0, column=0, padx=3, pady=6, sticky="ew")
+
+        self.btn_adicionar_pagamento = ctk.CTkButton(
+            acoes_principais,
+            text=t('btn_adicionar_pagamento', default='Adicionar Pagamento'),
+            height=34,
+            font=("Arial", 11, "bold"),
+            fg_color="#16a34a",
+            hover_color="#15803d",
+            command=self._adicionar_pagamento_atual,
+        )
+        self.btn_adicionar_pagamento.grid(row=0, column=1, padx=3, pady=6, sticky="ew")
+
+        self.btn_remover_pagamento = ctk.CTkButton(
+            acoes_principais,
+            text=t("pdv_remover_pagamento", default="Remover Pagto"),
+            height=34,
+            font=("Arial", 11, "bold"),
+            fg_color="#475569",
+            hover_color="#334155",
+            command=self._remover_pagamento_selecionado,
+        )
+        self.btn_remover_pagamento.grid(row=0, column=2, padx=3, pady=6, sticky="ew")
+
+        self.btn_orcamento = ctk.CTkButton(
+            acoes_principais,
+            text=t("pdv_orcamento_comercial").upper(),
+            height=34,
+            font=("Arial", 11, "bold"),
+            fg_color="#0e7490",
+            hover_color="#0c5a7a",
+            command=self._gerar_orcamento_comercial,
+        )
+        self.btn_orcamento.grid(row=0, column=3, padx=3, pady=6, sticky="ew")
+
+        self.btn_ver_orcamentos = ctk.CTkButton(
+            acoes_principais,
+            text=t("pdv_ver_orcamentos", default="Ver orçamentos").upper(),
+            height=34,
+            font=("Arial", 11, "bold"),
+            fg_color="#334155",
+            hover_color="#475569",
+            command=lambda: self._recuperar_documento_pdv("orcamento"),
+        )
+        self.btn_ver_orcamentos.grid(row=0, column=4, padx=3, pady=6, sticky="ew")
+
+        self.btn_frete = ctk.CTkButton(
+            acoes_principais,
+            text=t("ui_frete", default="FRETE").upper(),
+            height=34,
+            font=("Arial", 11, "bold"),
+            fg_color="#0284c7",
+            hover_color="#0369a1",
+            command=self._abrir_frete,
+        )
+        self.btn_frete.grid(row=0, column=5, padx=3, pady=6, sticky="ew")
+
+        self.btn_fechamento_caixa = ctk.CTkButton(
+            acoes_principais,
+            text=t("ui_fechamento_de_caixa").upper(),
+            height=34,
+            font=("Arial", 11, "bold"),
+            fg_color="#16a34a",
+            hover_color="#15803d",
+            command=self._fechamento_de_caixa,
+        )
+        self.btn_fechamento_caixa.grid(row=0, column=6, padx=3, pady=6, sticky="ew")
+
+        self.ent_item_id = None
+        self.ent_item_nome = None
+        self.ent_item_valor = None
+
+        # ---------- CENTRO: carrinho ----------
         centro = ctk.CTkFrame(self, fg_color="#111827", corner_radius=8)
-        centro.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 6))
+        centro.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 6))
         centro.grid_rowconfigure(0, weight=1)
         centro.grid_columnconfigure(0, weight=1)
 
@@ -508,8 +662,9 @@ class FrmPDV(ctk.CTkToplevel):
         self.scroll_carrinho.grid(row=0, column=1, sticky="ns", padx=(0, 10), pady=10)
         self.tree_carrinho.configure(yscrollcommand=self.scroll_carrinho.set)
 
+        # ---------- RODAPE: pagamento + resumo ----------
         rodape = ctk.CTkFrame(self, fg_color="#0d1b2a", corner_radius=8)
-        rodape.grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 10))
+        rodape.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 10))
         rodape.grid_columnconfigure(0, weight=1)
         rodape.grid_columnconfigure(1, weight=0)
 
@@ -533,7 +688,7 @@ class FrmPDV(ctk.CTkToplevel):
             selected_hover_color="#fbbf24",
             unselected_color="#334155",
             unselected_hover_color="#475569",
-            text_color="#0f1720",
+            text_color="#f8fafc",
         )
         self.seg_pagamento.grid(row=1, column=0, sticky="w")
         self.seg_pagamento.set(self._metodo_pagamento)
@@ -555,127 +710,55 @@ class FrmPDV(ctk.CTkToplevel):
         ctk.CTkButton(
             linha_pagto,
             text=t('btn_adicionar_pagamento', default='Adicionar Pagamento'),
-            width=170,
+            width=165,
+            height=32,
             fg_color="#16a34a",
             command=self._adicionar_pagamento_atual,
         ).grid(row=0, column=2, padx=(0, 8))
         ctk.CTkButton(
             linha_pagto,
             text=t("ui_limpar_f2"),
-            width=120,
+            width=100,
+            height=32,
             fg_color="#64748b",
             command=self._limpar_venda,
-        ).grid(row=0, column=3)
-
-        acoes_venda = ctk.CTkFrame(painel_pagamento, fg_color="transparent")
-        acoes_venda.grid(row=3, column=0, sticky="ew", pady=(2, 4))
-        for coluna in range(3):
-            acoes_venda.grid_columnconfigure(coluna, weight=1, uniform="acoes_pdv")
-
+        ).grid(row=0, column=3, padx=(0, 8))
         ctk.CTkButton(
-            acoes_venda,
-            text=t('btn_imprimir_cupom').upper(),
-            width=156,
+            linha_pagto,
+            text=t("pdv_remover_pagamento", default="Remover Pagto"),
+            width=120,
             height=32,
+            fg_color="#475569",
+            command=self._remover_pagamento_selecionado,
+        ).grid(row=0, column=4, padx=(0, 8))
+        self.lbl_frete_info = ctk.CTkLabel(
+            linha_pagto,
+            text="",
             font=("Arial", 11, "bold"),
-            anchor="center",
-            fg_color="#0ea5e9",
-            command=self._imprimir_nao_fiscal_da_tela,
-        ).grid(row=0, column=0, padx=(0, 4), pady=(0, 4), sticky="ew")
-
-        ctk.CTkButton(
-            acoes_venda,
-            text=t('btn_emitir_nota').upper(),
-            width=156,
-            height=32,
-            font=("Arial", 11, "bold"),
-            anchor="center",
-            fg_color="#f59e0b",
-            command=self._gerar_xml_fiscal_da_tela,
-        ).grid(row=0, column=1, padx=4, pady=(0, 4), sticky="ew")
-
-        ctk.CTkButton(
-            acoes_venda,
-            text=t('btn_consultar').upper(),
-            width=156,
-            height=32,
-            font=("Arial", 11, "bold"),
-            anchor="center",
-            fg_color="#2563eb",
-            command=self._consultar_nota_fiscal_da_tela,
-        ).grid(row=0, column=2, padx=(4, 0), pady=(0, 4), sticky="ew")
-
-        ctk.CTkButton(
-            acoes_venda,
-            text=t('btn_imprimir_danfe_pdv').upper(),
-            width=156,
-            height=32,
-            font=("Arial", 11, "bold"),
-            anchor="center",
-            fg_color="#7c3aed",
-            command=self._imprimir_danfe_fiscal_da_tela,
-        ).grid(row=1, column=0, padx=(0, 4), sticky="ew")
-
-        ctk.CTkButton(
-            acoes_venda,
-            text=t('btn_gerar_pdf').upper(),
-            width=156,
-            height=32,
-            font=("Arial", 11, "bold"),
-            anchor="center",
-            fg_color="#64748b",
-            command=self._gerar_pdf_da_tela,
-        ).grid(row=1, column=1, padx=4, sticky="ew")
-
-        ctk.CTkButton(
-            acoes_venda,
-            text=t("ui_fechamento_de_caixa"),
-            width=156,
-            height=32,
-            font=("Arial", 11, "bold"),
-            anchor="center",
-            fg_color="#16a34a",
-            command=self._fechamento_de_caixa,
-        ).grid(row=1, column=2, padx=(4, 0), sticky="ew")
-
-        ctk.CTkButton(
-            acoes_venda,
-            text=t("pdv_orcamento_comercial").upper(),
-            width=156,
-            height=32,
-            font=("Arial", 11, "bold"),
-            fg_color="#0e7490",
-            command=self._gerar_orcamento_comercial,
-        ).grid(row=2, column=0, columnspan=3, pady=(4, 0), sticky="ew")
-        ctk.CTkButton(
-            acoes_venda, text=t("pdv_recuperar_venda"), height=30,
-            command=lambda: self._recuperar_documento_pdv("venda"),
-        ).grid(row=3, column=0, pady=(4, 0), padx=(0, 4), sticky="ew")
-        ctk.CTkButton(
-            acoes_venda, text=t("pdv_recuperar_orcamento"), height=30,
-            command=lambda: self._recuperar_documento_pdv("orcamento"),
-        ).grid(row=3, column=1, columnspan=2, pady=(4, 0), padx=(4, 0), sticky="ew")
+            text_color="#38bdf8",
+        )
+        self.lbl_frete_info.grid(row=0, column=5, sticky="w")
 
         self.tree_pagamentos = ttk.Treeview(
             painel_pagamento,
             columns=("metodo", "valor"),
             show="headings",
-            height=3,
+            height=4,
             style="PDV.Treeview",
         )
         self.tree_pagamentos.heading("metodo", text=t("ui_metodo"))
         self.tree_pagamentos.heading("valor", text=t("col_valor"))
         self.tree_pagamentos.column("metodo", width=170, anchor="w")
         self.tree_pagamentos.column("valor", width=130, anchor="e")
-        self.tree_pagamentos.grid(row=4, column=0, sticky="ew")
+        self.tree_pagamentos.grid(row=4, column=0, sticky="nsew")
 
         painel_resumo = ctk.CTkFrame(rodape, fg_color="#111827", corner_radius=8)
         painel_resumo.grid(row=0, column=1, sticky="nsew", padx=(8, 10), pady=10)
-        painel_resumo.grid_columnconfigure(0, weight=1)
-        painel_resumo.grid_columnconfigure(1, weight=1)
+        painel_resumo.grid_columnconfigure(0, weight=1, minsize=120)
+        painel_resumo.grid_columnconfigure(1, weight=1, minsize=140)
 
-        ctk.CTkLabel(painel_resumo, text=t("ui_resumo"), font=("Arial", 12, "bold"), text_color="#f8fafc").grid(
-            row=0, column=0, columnspan=2, sticky="e", padx=12, pady=(10, 8)
+        ctk.CTkLabel(painel_resumo, text=t("ui_resumo"), font=("Arial", 13, "bold"), text_color="#f8fafc").grid(
+            row=0, column=0, columnspan=2, sticky="e", padx=12, pady=(10, 6)
         )
         ctk.CTkLabel(painel_resumo, text=t("ui_total_1"), text_color="#cbd5e1").grid(row=1, column=0, sticky="e", padx=(12, 8), pady=3)
         self.lbl_subtotal = ctk.CTkLabel(painel_resumo, text=t("ui_r_0_00"), font=("Arial", 12, "bold"), text_color="#e2e8f0")
@@ -695,41 +778,77 @@ class FrmPDV(ctk.CTkToplevel):
         self.ent_desconto.insert(0, "0")
         self.ent_desconto.bind("<KeyRelease>", self._ao_alterar_desconto)
 
-        ctk.CTkLabel(painel_resumo, text=t("ui_valor_pago"), text_color="#cbd5e1").grid(row=3, column=0, sticky="e", padx=(12, 8), pady=3)
+        ctk.CTkLabel(painel_resumo, text=t("pdv_frete", default="Frete"), text_color="#cbd5e1").grid(row=3, column=0, sticky="e", padx=(12, 8), pady=3)
+        self.ent_frete = ctk.CTkEntry(
+            painel_resumo,
+            width=126,
+            height=30,
+            justify="right",
+            fg_color="#111827",
+            border_color="#93c5fd",
+            border_width=2,
+        )
+        self.ent_frete.grid(row=3, column=1, sticky="e", padx=(8, 12), pady=3)
+        self.ent_frete.insert(0, "0")
+        self.ent_frete.bind("<KeyRelease>", self._ao_alterar_frete)
+
+        ctk.CTkLabel(painel_resumo, text=t("ui_valor_pago"), text_color="#cbd5e1").grid(row=4, column=0, sticky="e", padx=(12, 8), pady=3)
         self.lbl_pago = ctk.CTkLabel(painel_resumo, text=t("ui_r_0_00"), font=("Arial", 12, "bold"), text_color="#22c55e")
-        self.lbl_pago.grid(row=3, column=1, sticky="e", padx=(8, 12), pady=3)
+        self.lbl_pago.grid(row=4, column=1, sticky="e", padx=(8, 12), pady=3)
 
-        ctk.CTkLabel(painel_resumo, text=t("ui_saldo"), text_color="#cbd5e1").grid(row=4, column=0, sticky="e", padx=(12, 8), pady=3)
+        ctk.CTkLabel(painel_resumo, text=t("ui_saldo"), text_color="#cbd5e1").grid(row=5, column=0, sticky="e", padx=(12, 8), pady=3)
         self.lbl_restante = ctk.CTkLabel(painel_resumo, text=t("ui_r_0_00"), font=("Arial", 12, "bold"), text_color="#f87171")
-        self.lbl_restante.grid(row=4, column=1, sticky="e", padx=(8, 12), pady=3)
+        self.lbl_restante.grid(row=5, column=1, sticky="e", padx=(8, 12), pady=3)
 
-        ctk.CTkLabel(painel_resumo, text=t("ui_troco"), text_color="#cbd5e1").grid(row=5, column=0, sticky="e", padx=(12, 8), pady=3)
+        ctk.CTkLabel(painel_resumo, text=t("ui_troco"), text_color="#cbd5e1").grid(row=6, column=0, sticky="e", padx=(12, 8), pady=3)
         self.lbl_troco = ctk.CTkLabel(painel_resumo, text=t("ui_r_0_00"), font=("Arial", 12, "bold"), text_color="#f59e0b")
-        self.lbl_troco.grid(row=5, column=1, sticky="e", padx=(8, 12), pady=3)
+        self.lbl_troco.grid(row=6, column=1, sticky="e", padx=(8, 12), pady=3)
 
-        ctk.CTkLabel(painel_resumo, text=t("ui_total_liquido"), text_color="#cbd5e1").grid(row=6, column=0, sticky="e", padx=(12, 8), pady=(3, 12))
+        ctk.CTkLabel(painel_resumo, text=t("ui_total_liquido"), font=("Arial", 12, "bold"), text_color="#e2e8f0").grid(row=7, column=0, sticky="e", padx=(12, 8), pady=(6, 10))
         self.lbl_total = ctk.CTkLabel(painel_resumo, text=t("ui_r_0_00"), font=("Arial", 18, "bold"), text_color="#22c55e")
-        self.lbl_total.grid(row=6, column=1, sticky="e", padx=(8, 12), pady=(3, 12))
+        self.lbl_total.grid(row=7, column=1, sticky="e", padx=(8, 12), pady=(6, 10))
 
         self.btn_finalizar = ctk.CTkButton(
             painel_resumo,
             text=f"{t('btn_finalizar')} (F1)",
-            width=190,
+            width=210,
+            height=36,
+            font=("Arial", 13, "bold"),
             fg_color="#16a34a",
             command=self._finalizar_venda,
         )
-        self.btn_finalizar.grid(row=7, column=0, columnspan=2, sticky="e", padx=(8, 12), pady=(0, 10))
+        self.btn_finalizar.grid(row=8, column=0, columnspan=2, sticky="e", padx=(12, 12), pady=(0, 12))
 
-        ctk.CTkCheckBox(
-            painel_resumo,
-            text=t("ui_impressao_automatica"),
-            variable=self._auto_impressao,
-            onvalue=True,
-            offvalue=False,
-            text_color="#cbd5e1",
-        ).grid(row=8, column=0, columnspan=2, sticky="e", padx=(8, 12), pady=(0, 8))
-
+        self._atualizar_indicador_frete()
         self._atualizar_resumo()
+
+    def _atualizar_estado_acoes_pos_venda(self, ativo: bool):
+        if hasattr(self, "btn_imprimir_cupom"):
+            self.btn_imprimir_cupom.configure(
+                state="normal" if ativo else "disabled",
+                fg_color="#0ea5e9" if ativo else "#334155",
+                text_color="#ffffff" if ativo else "#94a3b8",
+            )
+        if hasattr(self, "btn_emitir_nota"):
+            self.btn_emitir_nota.configure(
+                state="disabled",
+                fg_color="#334155",
+                text_color="#94a3b8",
+            )
+
+    def _atualizar_indicador_frete(self):
+        if not hasattr(self, "lbl_frete_info"):
+            return
+        envio_id = getattr(self, "_frete_envio_id", None)
+        cotacao = dict(getattr(self, "_frete_cotacao", None) or {})
+        valor = float(getattr(self, "_frete_cobrado", 0.0) or 0.0)
+        if envio_id:
+            transp = str(cotacao.get("transportadora") or cotacao.get("provider") or "Transportadora").strip()
+            self.lbl_frete_info.configure(text=f"Frete #{envio_id}: {transp} ({_fmt_moeda(valor)})")
+        elif valor > 0:
+            self.lbl_frete_info.configure(text=f"Frete informado: {_fmt_moeda(valor)}")
+        else:
+            self.lbl_frete_info.configure(text="")
 
     def _sync_metodo_pagamento(self, valor):
         self._metodo_pagamento = valor or "DINHEIRO"
@@ -847,7 +966,1291 @@ class FrmPDV(ctk.CTkToplevel):
         return min(desconto, self._total_itens())
 
     def _total_liquido(self):
-        return float(max(_valor_monetario(self._total_itens()) - _valor_monetario(self._total_desconto()), Decimal("0")))
+        subtotal = _valor_monetario(self._total_itens())
+        desconto = _valor_monetario(self._total_desconto())
+        frete = max(_valor_monetario(getattr(self, "_frete_cobrado", 0.0)), Decimal("0"))
+        return float(max(subtotal - desconto + frete, Decimal("0")))
+
+    def _ao_alterar_frete(self, _event=None):
+        try:
+            novo_valor = max(
+                float(_valor_monetario(_to_float(self.ent_frete.get() or 0))), 0.0
+            )
+        except Exception:
+            novo_valor = 0.0
+        valor_anterior = float(getattr(self, "_frete_cobrado", 0.0) or 0)
+        operation_id = str(getattr(self, "_frete_operation_id", "") or "")
+        if operation_id:
+            try:
+                from core.logistica.pdv_integration import (
+                    atualizar_valor_frete_pdv,
+                    renovar_claim_pdv,
+                )
+
+                renovar_claim_pdv(
+                    str(getattr(self, "_operacao_venda_id", "") or ""),
+                    str(getattr(self, "_frete_claim_token", "") or ""),
+                    int(getattr(self, "_frete_claim_version", 0) or 0),
+                )
+                atualizado = atualizar_valor_frete_pdv(
+                    operation_id,
+                    novo_valor,
+                    claim_token=str(
+                        getattr(self, "_frete_claim_token", "") or ""
+                    ),
+                    claim_fencing_version=int(
+                        getattr(self, "_frete_claim_version", 0) or 0
+                    ),
+                )
+            except Exception as exc:
+                self.ent_frete.delete(0, "end")
+                self.ent_frete.insert(0, f"{valor_anterior:.2f}")
+                self._atualizar_resumo()
+                messagebox.showerror(
+                    "FRS Logística",
+                    f"Não foi possível atualizar o valor do frete: {exc}",
+                    parent=self,
+                )
+                return
+            self._frete_contexto = dict(atualizado.get("contexto") or {})
+            self._frete_context_hash = str(atualizado.get("hash") or "")
+            self._frete_cotacao = dict(atualizado.get("cotacao") or {})
+        self._frete_cobrado = novo_valor
+        cotacao = getattr(self, "_frete_cotacao", None)
+        if isinstance(cotacao, dict):
+            cotacao["valor_cobrado_cliente"] = self._frete_cobrado
+        self._atualizar_indicador_frete()
+        self._atualizar_resumo()
+
+    def _abrir_frete(self):
+        from core.logistica.acesso import (
+            LicencaLogisticaInativa,
+            MENSAGEM_LICENCA_INATIVA,
+            pode_abrir_interface_logistica,
+        )
+
+        if not pode_abrir_interface_logistica(
+            str(
+                getattr(self.master, "role", getattr(self, "role", ""))
+                or ""
+            ).strip().upper()
+        ):
+            messagebox.showwarning(
+                "FRS Logística",
+                MENSAGEM_LICENCA_INATIVA,
+                parent=self,
+            )
+            return
+        self._recuperar_frete_pdv()
+        estado_recuperado = self._estado_frete_pdv_recuperado()
+        if (
+            estado_recuperado
+            and not estado_recuperado.get("envio")
+            and not self._conciliar_frete_pdv_pendente(estado_recuperado)
+        ):
+            return
+
+        # Tela unificada FRS Logística: o botão/layout do PDV permanecem;
+        # apenas o handler abre FrmLogistica com o contexto da venda
+        # (cliente e destinatário já vinculados, sem nova pesquisa).
+        try:
+            import re as _re
+
+            from core.logistica.ui import ContextoLogistica, FrmLogistica
+
+            _orc = dict(getattr(self, "_orcamento_vinculado", None) or {})
+            _dest = dict(getattr(self, "_frete_destinatario", None) or {})
+            _cliente_frete = dict(getattr(self, "_frete_cliente", None) or {})
+            _base = self._destinatario_de_cliente_pdv(
+                {
+                    **_orc,
+                    **_cliente_frete,
+                    "nome": (
+                        _cliente_frete.get("nome")
+                        or _orc.get("cliente")
+                        or _dest.get("nome")
+                        or ""
+                    ),
+                    "telefone": (
+                        _cliente_frete.get("telefone")
+                        or _orc.get("cliente_telefone")
+                        or _dest.get("telefone")
+                        or ""
+                    ),
+                    "id": (
+                        _cliente_frete.get("id")
+                        or _orc.get("cliente_id")
+                        or _dest.get("cliente_id")
+                        or 0
+                    ),
+                }
+            )
+            _cliente = {
+                **_base,
+                **{k: v for k, v in _dest.items() if v not in (None, "")},
+            }
+            _cliente["cliente_id"] = (
+                _cliente.get("cliente_id") or _orc.get("cliente_id") or None
+            )
+            if not _cliente.get("cep"):
+                _achado = _re.search(
+                    r"\b(\d{5}-?\d{3})\b",
+                    str(_orc.get("cliente_endereco") or ""),
+                )
+                if _achado:
+                    _cliente["cep"] = _achado.group(1)
+            _cep_origem = ""
+            try:
+                _achado_origem = _re.search(
+                    r"\b(\d{5}-?\d{3})\b",
+                    str(obter_dados_oficina().get("endereco_oficina") or ""),
+                )
+                if _achado_origem:
+                    _cep_origem = _achado_origem.group(1)
+            except Exception:
+                pass
+            _valor_total = None
+            try:
+                if hasattr(self, "atualizar_total"):
+                    _valor_total = float(self.atualizar_total() or 0) or None
+            except Exception:
+                _valor_total = None
+            _contexto = ContextoLogistica.do_pdv(
+                self,
+                cliente=_cliente,
+                remetente={"cep": _cep_origem},
+                destinatario=_dest,
+                valor_total=_valor_total,
+                envio_atual=self._envio_atual_pdv(),
+                venda_ref=getattr(self, "_operacao_venda_id", None),
+            )
+            FrmLogistica(self, _contexto)
+            return
+        except Exception as exc:
+            messagebox.showerror(
+                "FRS Logística",
+                f"Não foi possível abrir a logística do PDV: {exc}",
+                parent=self,
+            )
+            return
+
+        win = ctk.CTkToplevel(self)
+        win.title("FRS Logística - PDV")
+        win.geometry("660x640")
+        win.grab_set()
+        win.focus_force()
+
+        ctk.CTkLabel(
+            win,
+            text="PDV - Venda em andamento",
+            font=("Arial", 13, "bold"),
+        ).pack(anchor="w", padx=14, pady=(12, 4))
+        ctk.CTkLabel(
+            win,
+            text=(
+                "Modalidade: TRANSPORTADORA "
+                "(o frete será contabilizado nesta venda)"
+            ),
+            text_color="#bdc3c7",
+            wraplength=620,
+            justify="left",
+        ).pack(anchor="w", padx=14, pady=(0, 8))
+
+        cliente_frete = ctk.CTkFrame(win, fg_color="#1f2a38")
+        cliente_frete.pack(fill="x", padx=14, pady=(0, 4))
+        lbl_cliente_frete = ctk.CTkLabel(
+            cliente_frete,
+            text=self._rotulo_cliente_destinatario_frete(),
+            anchor="w",
+            justify="left",
+            wraplength=360,
+        )
+        lbl_cliente_frete.pack(side="left", padx=8, pady=6, fill="x", expand=True)
+        ctk.CTkButton(
+            cliente_frete,
+            text="CADASTRAR CLIENTE",
+            width=150,
+            fg_color="#16a34a",
+            command=lambda: self._abrir_cliente_frete_pdv(
+                win, lbl_cliente_frete, ent_destino
+            ),
+        ).pack(side="right", padx=(0, 6), pady=6)
+        btn_destinatario = ctk.CTkButton(
+            cliente_frete,
+            text="DESTINATÁRIO",
+            width=120,
+            fg_color="#64748b",
+            command=lambda: self._editar_destinatario_frete_pdv(
+                win, lbl_cliente_frete, ent_destino
+            ),
+        )
+        btn_destinatario.pack(side="right", padx=(0, 6), pady=6)
+
+        campos = ctk.CTkFrame(win)
+        campos.pack(fill="x", padx=14, pady=4)
+        campos.grid_columnconfigure((0, 1), weight=1)
+        ctk.CTkLabel(campos, text="CEP de origem").grid(
+            row=0, column=0, padx=8, pady=(8, 2), sticky="w"
+        )
+        ctk.CTkLabel(campos, text="CEP de destino").grid(
+            row=0, column=1, padx=8, pady=(8, 2), sticky="w"
+        )
+        ent_origem = ctk.CTkEntry(campos)
+        ent_destino = ctk.CTkEntry(campos)
+        ent_origem.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
+        ent_destino.grid(row=1, column=1, padx=8, pady=(0, 8), sticky="ew")
+        try:
+            endereco = str(obter_dados_oficina().get("endereco_oficina") or "")
+            import re
+
+            achado = re.search(r"\b(\d{5}-?\d{3})\b", endereco)
+            if achado:
+                ent_origem.insert(0, achado.group(1))
+        except Exception:
+            pass
+        destino_inicial = str(
+            (
+                getattr(self, "_frete_destinatario", None)
+                or self._orcamento_vinculado
+                or {}
+            ).get("cliente_endereco")
+            or (
+                getattr(self, "_frete_destinatario", None)
+                or self._orcamento_vinculado
+                or {}
+            ).get("cep")
+            or ""
+        )
+        try:
+            import re
+
+            achado_destino = re.search(
+                r"\b(\d{5}-?\d{3})\b", destino_inicial
+            )
+            if achado_destino:
+                ent_destino.insert(0, achado_destino.group(1))
+        except Exception:
+            pass
+
+        ctk.CTkLabel(
+            campos, text="Peso (kg)"
+        ).grid(row=2, column=0, padx=8, pady=(2, 2), sticky="w")
+        ctk.CTkLabel(
+            campos, text="Altura x Largura x Comprimento (cm)"
+        ).grid(row=2, column=1, padx=8, pady=(2, 2), sticky="w")
+        ent_peso = ctk.CTkEntry(campos, placeholder_text="0.3")
+        ent_dimensoes = ctk.CTkEntry(
+            campos, placeholder_text="10 x 20 x 30"
+        )
+        ent_peso.grid(row=3, column=0, padx=8, pady=(0, 8), sticky="ew")
+        ent_dimensoes.grid(
+            row=3, column=1, padx=8, pady=(0, 8), sticky="ew"
+        )
+
+        ctk.CTkLabel(
+            win, text="Opções de frete", font=("Arial", 12, "bold")
+        ).pack(anchor="w", padx=14, pady=(6, 2))
+
+        botoes = ctk.CTkFrame(win, fg_color="transparent")
+        botoes.pack(side="bottom", fill="x", padx=14, pady=(6, 12))
+
+        ent_valor = ctk.CTkEntry(win)
+        ent_valor.pack(side="bottom", fill="x", padx=14, pady=(0, 6))
+        ctk.CTkLabel(win, text="Valor a cobrar do cliente").pack(
+            side="bottom", anchor="w", padx=14, pady=(6, 2)
+        )
+
+        tree = ttk.Treeview(
+            win,
+            columns=("provider", "transportadora", "servico", "valor", "prazo"),
+            show="headings",
+            height=5,
+            style="PDV.Treeview",
+        )
+        for coluna, titulo, largura in (
+            ("provider", "Provedor", 95),
+            ("transportadora", "Transportadora", 130),
+            ("servico", "Serviço", 150),
+            ("valor", "Custo estimado", 95),
+            ("prazo", "Prazo", 70),
+        ):
+            tree.heading(coluna, text=titulo)
+            tree.column(coluna, width=largura)
+        tree.pack(fill="both", expand=True, padx=14, pady=4)
+        estado = {"cotacoes": [], "ocupado": False}
+
+        cotacao_atual = dict(getattr(self, "_frete_cotacao", None) or {})
+        if cotacao_atual:
+            estado["cotacoes"] = [cotacao_atual]
+            tree.insert(
+                "",
+                "end",
+                iid="0",
+                values=(
+                    cotacao_atual.get("provider"),
+                    cotacao_atual.get("transportadora"),
+                    cotacao_atual.get("servico"),
+                    f"R$ {float(cotacao_atual.get('valor_cotado') or 0):.2f}",
+                    cotacao_atual.get("prazo_dias"),
+                ),
+            )
+            tree.selection_set("0")
+            tree.focus("0")
+            ent_valor.insert(
+                0,
+                f"{float(getattr(self, '_frete_cobrado', 0.0) or cotacao_atual.get('valor_cotado') or 0):.2f}",
+            )
+
+        def selecionar_cotacao(_evento=None):
+            selecao = tree.selection()
+            if not selecao or not estado["cotacoes"]:
+                return
+            try:
+                cotacao = estado["cotacoes"][int(selecao[0])]
+            except (IndexError, TypeError, ValueError):
+                return
+            ent_valor.delete(0, "end")
+            ent_valor.insert(
+                0,
+                f"{float(cotacao.get('valor_cotado') or 0):.2f}",
+            )
+
+        tree.bind("<<TreeviewSelect>>", selecionar_cotacao)
+
+        def fechar():
+            if estado["ocupado"]:
+                messagebox.showwarning(
+                    "FRS Logística",
+                    "Aguarde a conclusão da operação externa.",
+                    parent=win,
+                )
+                return
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        def ler_volumes():
+            try:
+                partes = [
+                    parte.strip().replace(",", ".")
+                    for parte in ent_dimensoes.get().lower().split("x")
+                ]
+                if len(partes) != 3:
+                    raise ValueError
+                return [
+                    {
+                        "peso_kg": float(
+                            str(ent_peso.get()).replace(",", ".")
+                        ),
+                        "altura_cm": float(partes[0]),
+                        "largura_cm": float(partes[1]),
+                        "comprimento_cm": float(partes[2]),
+                    }
+                ]
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "Informe peso e dimensões válidas, por exemplo "
+                    "0,3 e 10 x 20 x 30."
+                )
+
+        def cotar():
+            if estado["ocupado"]:
+                return
+            try:
+                volumes = ler_volumes()
+                cotacoes = self._cotar_frete_pdv(
+                    {
+                        "origem_cep": ent_origem.get().strip(),
+                        "destino_cep": ent_destino.get().strip(),
+                        "volumes": volumes,
+                        "valor_segurado": 0,
+                    }
+                )
+                estado["cotacoes"] = cotacoes
+                tree.delete(*tree.get_children())
+                for indice_cot, cotacao in enumerate(cotacoes):
+                    tree.insert(
+                        "",
+                        "end",
+                        iid=str(indice_cot),
+                        values=(
+                            cotacao.get("provider"),
+                            cotacao.get("transportadora"),
+                            cotacao.get("servico"),
+                            f"R$ {float(cotacao.get('valor_cotado') or 0):.2f}",
+                            cotacao.get("prazo_dias"),
+                        ),
+                    )
+                if cotacoes:
+                    ent_valor.delete(0, "end")
+                    ent_valor.insert(
+                        0,
+                        f"{float(cotacoes[0].get('valor_cotado') or 0):.2f}",
+                    )
+                    tree.selection_set("0")
+                    tree.focus("0")
+            except LicencaLogisticaInativa as exc:
+                messagebox.showwarning("FRS Logística", str(exc), parent=win)
+                return
+            except Exception as exc:
+                messagebox.showerror("PDV", f"Falha ao cotar frete: {exc}", parent=win)
+
+        def contratar():
+            selecao = tree.selection()
+            if not selecao:
+                messagebox.showwarning(
+                    "PDV", "Selecione uma cotação.", parent=win
+                )
+                return
+            if getattr(self, "_frete_envio_id", None):
+                messagebox.showinfo(
+                    "PDV",
+                    "Esta venda já possui frete contratado. "
+                    "A operação não será duplicada.",
+                    parent=win,
+                )
+                return
+            try:
+                volumes = ler_volumes()
+                cotacao = estado["cotacoes"][int(selecao[0])]
+                valor = _to_float(
+                    ent_valor.get() or cotacao.get("valor_cotado") or 0
+                )
+            except (IndexError, TypeError, ValueError) as exc:
+                messagebox.showwarning(
+                    "PDV",
+                    str(exc) or "Confirme os dados do frete.",
+                    parent=win,
+                )
+                return
+            confirmado = messagebox.askyesno(
+                "Confirmar contratação",
+                (
+                    "Contratar o frete desta venda?\n\n"
+                    f"Provedor: {cotacao.get('provider')}\n"
+                    f"Transportadora: {cotacao.get('transportadora')}\n"
+                    f"Serviço: {cotacao.get('servico')}\n"
+                    f"Valor do provedor: R$ {float(cotacao.get('valor_cotado') or 0):.2f}\n"
+                    f"Valor do cliente: R$ {valor:.2f}\n\n"
+                    "A contratação externa pode gerar cobrança. Confirma?"
+                ),
+                parent=win,
+            )
+            if not confirmado:
+                return
+            estado["ocupado"] = True
+            btn_contratar.configure(state="disabled", text="CONTRATANDO...")
+            btn_cotar.configure(state="disabled")
+            try:
+                resultado = self._contratar_frete_pdv(
+                    cotacao,
+                    volumes,
+                    ent_origem.get().strip(),
+                    ent_destino.get().strip(),
+                    valor,
+                    dict(getattr(self, "_frete_destinatario", None) or {}),
+                )
+                win.destroy()
+                messagebox.showinfo(
+                    "FRS Logística",
+                    (
+                        "Frete contratado e vinculado à venda em andamento.\n"
+                        f"Envio: {resultado['envio_id']}\n"
+                        f"Rastreio: {resultado.get('codigo_rastreio') or 'ainda indisponível'}"
+                    ),
+                    parent=self,
+                )
+            except LicencaLogisticaInativa as exc:
+                messagebox.showwarning("FRS Logística", str(exc), parent=win)
+                return
+            except Exception as exc:
+                messagebox.showerror("PDV", f"Falha ao contratar frete: {exc}", parent=win)
+            finally:
+                estado["ocupado"] = False
+                try:
+                    btn_contratar.configure(state="normal", text="CONTRATAR")
+                    btn_cotar.configure(state="normal")
+                except Exception:
+                    pass
+
+        btn_cotar = ctk.CTkButton(
+            botoes,
+            text="COTAR",
+            fg_color="#2980b9",
+            command=cotar,
+        )
+        btn_cotar.pack(side="left", padx=(0, 8))
+        btn_contratar = ctk.CTkButton(
+            botoes,
+            text="CONTRATAR",
+            fg_color="#27ae60",
+            command=contratar,
+        )
+        btn_contratar.pack(side="left", padx=(0, 8))
+
+        def _habilitar_acoes_envio():
+            tem_envio = bool(getattr(self, "_frete_envio_id", None))
+            try:
+                btn_gerar_etiqueta.configure(
+                    state="normal" if tem_envio else "disabled"
+                )
+                btn_rastrear.configure(state="normal" if tem_envio else "disabled")
+                btn_imprimir_etiqueta.configure(
+                    state="normal" if tem_envio else "disabled"
+                )
+            except Exception:
+                pass
+
+        btn_gerar_etiqueta = ctk.CTkButton(
+            botoes,
+            text="GERAR ETIQUETA",
+            fg_color="#8e44ad",
+            command=self._acao_gerar_etiqueta_pdv,
+            state="disabled",
+        )
+        btn_gerar_etiqueta.pack(side="left", padx=(0, 8))
+        btn_rastrear = ctk.CTkButton(
+            botoes,
+            text="RASTREAR",
+            fg_color="#16a085",
+            command=self._acao_rastrear_pdv,
+            state="disabled",
+        )
+        btn_rastrear.pack(side="left", padx=(0, 8))
+        btn_imprimir_etiqueta = ctk.CTkButton(
+            botoes,
+            text="IMPRIMIR ETIQUETA",
+            fg_color="#d35400",
+            command=self._acao_imprimir_etiqueta_pdv,
+            state="disabled",
+        )
+        btn_imprimir_etiqueta.pack(side="left", padx=(0, 8))
+        _habilitar_acoes_envio()
+
+        ctk.CTkButton(
+            botoes,
+            text="CANCELAR",
+            fg_color="#7f8c8d",
+            command=fechar,
+        ).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", fechar)
+
+    def _recuperar_frete_pdv(self):
+        estado = self._estado_frete_pdv_recuperado()
+        if not estado:
+            return
+        draft_recuperado = str(
+            estado.get("payload", {}).get("draft_operation_id") or ""
+        )
+        if (
+            self._carrinho
+            and str(self._operacao_venda_id) != draft_recuperado
+        ):
+            try:
+                from core.logistica.pdv_integration import (
+                    liberar_rascunho_pdv_reivindicado,
+                )
+
+                liberar_rascunho_pdv_reivindicado(draft_recuperado)
+            except Exception:
+                pass
+            return
+        self._operacao_venda_id = draft_recuperado
+        self._frete_operation_id = str(estado.get("operation_id") or "")
+        self._frete_context_hash = str(
+            estado.get("operacao", {}).get("draft_context_hash") or ""
+        )
+        payload = dict(estado.get("payload") or {})
+        self._frete_contexto = dict(payload.get("draft_context") or {})
+        self._frete_cliente = dict(payload.get("cliente_venda") or {})
+        self._frete_destinatario = dict(payload.get("destinatario") or {})
+        snapshot = dict(payload.get("draft_snapshot") or {})
+        if snapshot and not self._carrinho:
+            self._carrinho = [
+                dict(item) for item in (snapshot.get("items") or [])
+            ]
+            self._pagamentos = [
+                dict(item) for item in (snapshot.get("payments") or [])
+            ]
+            self._orcamento_vinculado = dict(
+                snapshot.get("orcamento_vinculado") or {}
+            ) or None
+            self._metodo_pagamento = str(
+                snapshot.get("metodo_pagamento") or self._metodo_pagamento
+            )
+            if hasattr(self, "ent_desconto"):
+                self.ent_desconto.delete(0, "end")
+                self.ent_desconto.insert(
+                    0, str(snapshot.get("desconto") or 0)
+                )
+            self._renderizar_carrinho()
+            self._renderizar_pagamentos()
+        envio = estado.get("envio") or {}
+        if not envio:
+            return
+        cotacao = dict(payload.get("cotacao") or {})
+        valor = float(
+            payload.get("valor_cobrado_cliente")
+            or envio.get("valor_cobrado_cliente")
+            or 0
+        )
+        self._frete_envio_id = int(envio["id"])
+        self._frete_cotacao = {**cotacao, "valor_cobrado_cliente": valor}
+        self._frete_modalidade = "TRANSPORTADORA"
+        self._frete_cobrado = valor
+        if hasattr(self, "ent_frete"):
+            self.ent_frete.delete(0, "end")
+            self.ent_frete.insert(0, f"{valor:.2f}")
+        if hasattr(self, "_atualizar_indicador_frete"):
+            self._atualizar_indicador_frete()
+        if hasattr(self, "_atualizar_resumo"):
+            self._atualizar_resumo()
+
+    def _cotar_frete_pdv(self, dados):
+        from core.logistica.frete import cotar_fretes
+
+        return cotar_fretes(dados)
+
+    def _contratar_frete_pdv(
+        self,
+        cotacao,
+        volumes,
+        origem,
+        destino,
+        valor,
+        destinatario=None,
+    ):
+        from core.logistica.pdv_integration import contratar_frete_pdv
+
+        if getattr(self, "_frete_envio_id", None):
+            raise ValueError("Esta venda já possui frete contratado.")
+        role = str(
+            getattr(
+                getattr(self, "master", None),
+                "role",
+                getattr(self, "role", ""),
+            )
+            or ""
+        ).strip().upper()
+        valor = float(_valor_monetario(_to_float(valor)))
+        try:
+            resultado = contratar_frete_pdv(
+                role,
+                dict(cotacao or {}),
+                list(volumes or []),
+                origem,
+                destino,
+                valor,
+                str(
+                    (self._orcamento_vinculado or {}).get("cliente") or ""
+                ),
+                self._operacao_venda_id,
+                self._snapshot_rascunho_pdv(),
+                self._frete_claim_owner,
+                self._frete_claim_token,
+                self._frete_claim_version or None,
+                int(
+                    (self._orcamento_vinculado or {}).get("cliente_id") or 0
+                )
+                or None,
+                dict(destinatario or self._frete_destinatario or {}),
+            )
+        except Exception as exc:
+            operation_id = str(getattr(exc, "operation_id", "") or "")
+            if operation_id:
+                self._frete_operation_id = operation_id
+                claim = dict(getattr(exc, "claim", {}) or {})
+                self._frete_claim_token = str(
+                    claim.get("owner_token") or self._frete_claim_token
+                )
+                self._frete_claim_version = int(
+                    claim.get("fencing_version")
+                    or self._frete_claim_version
+                    or 0
+                )
+            raise
+        self._frete_operation_id = str(resultado["operation_id"])
+        claim = dict(resultado.get("claim") or {})
+        self._frete_claim_token = str(
+            claim.get("owner_token") or self._frete_claim_token
+        )
+        self._frete_claim_version = int(
+            claim.get("fencing_version") or self._frete_claim_version or 0
+        )
+        payload = dict(resultado.get("payload") or {})
+        self._frete_contexto = dict(payload.get("draft_context") or {})
+        self._frete_context_hash = str(
+            resultado.get("draft_context_hash")
+            or payload.get("draft_context_hash")
+            or ""
+        )
+        self._frete_envio_id = int(resultado["envio_id"])
+        self._frete_cotacao = {
+            **dict(cotacao or {}),
+            "valor_cobrado_cliente": valor,
+        }
+        self._frete_modalidade = "TRANSPORTADORA"
+        self._frete_cobrado = valor
+        if hasattr(self, "ent_frete"):
+            self.ent_frete.delete(0, "end")
+            self.ent_frete.insert(0, f"{valor:.2f}")
+        if hasattr(self, "_atualizar_indicador_frete"):
+            self._atualizar_indicador_frete()
+        self._atualizar_resumo()
+        return {
+            **resultado,
+            "valor_cobrado_cliente": valor,
+        }
+
+    # ------------------------------------------------------------------
+    #  Etiquetas, rastreamento e impressao no PDV
+    # ------------------------------------------------------------------
+
+    def _envio_atual_pdv(self) -> dict[str, Any] | None:
+        """Retorna o registro local do envio da venda em andamento."""
+        envio_id = int(getattr(self, "_frete_envio_id", 0) or 0)
+        if envio_id <= 0:
+            return None
+        from core.logistica.repository import obter_envio
+
+        return obter_envio(envio_id)
+
+    def _acao_gerar_etiqueta_pdv(self) -> None:
+        """Recupera a etiqueta do envio já contratado (cache local ou URL persistida).
+
+        Nunca contrata novamente: apenas reutiliza o arquivo em cache ou baixa
+        a etiqueta já existente do envio vinculado à venda.
+        """
+        from core.logistica.acesso import pode_acessar_logistica
+
+        if not pode_acessar_logistica("operador"):
+            messagebox.showerror(
+                "FRS Logística",
+                t(
+                    "log_ui_licenca_inativa",
+                    default="A licença de logística não está ativa para esta instalação.",
+                ),
+                parent=self,
+            )
+            return
+        envio = self._envio_atual_pdv()
+        if not envio:
+            messagebox.showwarning(
+                "FRS Logística",
+                t("pdv_log_etq_sem_envio", default="Nenhum envio contratado para esta venda."),
+                parent=self,
+            )
+            return
+        provider = str(envio.get("provider") or "").strip().lower()
+        envio_id_externo = str(envio.get("provider_shipment_id") or "").strip()
+        if not envio_id_externo:
+            messagebox.showerror(
+                "FRS Logística",
+                t(
+                    "pdv_log_etq_sem_id_externo",
+                    default="O envio não possui identificador externo.",
+                ),
+                parent=self,
+            )
+            return
+        from core.logistica.impressao_etiqueta import (
+            baixar_etiqueta,
+            caminho_etiqueta_local,
+        )
+
+        caminho = caminho_etiqueta_local(provider, envio_id_externo)
+        if caminho:
+            formato = caminho.rsplit(".", 1)[-1].upper() if "." in caminho else ""
+            messagebox.showinfo(
+                "FRS Logística",
+                t(
+                    "pdv_log_etq_cache",
+                    default="Etiqueta recuperada do cache local.\nArquivo: {arquivo}",
+                ).format(arquivo=caminho, formato=formato),
+                parent=self,
+            )
+            return
+        tracking_url = str(
+            envio.get("label_url") or envio.get("tracking_url") or ""
+        ).strip()
+        if not tracking_url:
+            messagebox.showerror(
+                "FRS Logística",
+                t(
+                    "pdv_log_etq_indisponivel",
+                    default="A etiqueta deste envio está indisponível.",
+                ),
+                parent=self,
+            )
+            return
+        try:
+            arquivo = baixar_etiqueta(
+                tracking_url,
+                provider,
+                envio_id_externo,
+            )
+        except Exception as exc:
+            messagebox.showerror(
+                "FRS Logística",
+                t(
+                    "pdv_log_etq_falha_download",
+                    default="Falha ao baixar a etiqueta existente: {erro}",
+                ).format(erro=exc),
+                parent=self,
+            )
+            return
+        try:
+            from core.logistica.repository import atualizar_envio
+
+            atualizar_envio(
+                int(envio["id"]),
+                {"status_envio": "ETIQUETA_GERADA"},
+            )
+        except Exception:
+            pass
+        messagebox.showinfo(
+            "FRS Logística",
+            t(
+                "pdv_log_etq_baixada",
+                default="Etiqueta recuperada e salva em cache local.\nArquivo: {arquivo}",
+            ).format(
+                arquivo=arquivo["caminho"], formato=str(arquivo.get("formato") or "").upper()
+            ),
+            parent=self,
+        )
+
+
+    def _acao_rastrear_pdv(self) -> None:
+        """Consulta o rastreamento do envio da venda PDV e exibe status."""
+        envio = self._envio_atual_pdv()
+        if not envio:
+            messagebox.showwarning(
+                "FRS Logística",
+                "Nenhum envio contratado para esta venda.",
+                parent=self,
+            )
+            return
+        from core.logistica.frete import rastrear_envio
+
+        consulta = {
+            "provider": str(envio.get("provider") or ""),
+            "provider_shipment_id": str(envio.get("provider_shipment_id") or ""),
+            "status_envio": str(envio.get("status_envio") or ""),
+            "codigo_rastreio": str(envio.get("codigo_rastreio") or ""),
+        }
+        if not consulta["provider_shipment_id"]:
+            messagebox.showerror(
+                "FRS Logística",
+                "O envio não possui identificador externo para rastreamento.",
+                parent=self,
+            )
+            return
+        try:
+            resultado = rastrear_envio(consulta)
+        except Exception as exc:
+            messagebox.showerror(
+                "FRS Logística",
+                f"Falha ao consultar rastreamento: {exc}",
+                parent=self,
+            )
+            return
+        status = str(resultado.get("status") or envio.get("status_envio") or "")
+        codigo = str(
+            resultado.get("codigo_rastreio") or envio.get("codigo_rastreio") or ""
+        )
+        tracking_url = str(
+            resultado.get("tracking_url") or envio.get("tracking_url") or ""
+        )
+        from core.logistica.repository import atualizar_status_envio
+
+        try:
+            atualizar_status_envio(
+                int(envio["id"]),
+                status or envio.get("status_envio") or "CONTRATADO",
+                codigo_rastreio=codigo or "",
+                tracking_url=tracking_url or "",
+            )
+        except Exception:
+            pass
+        linhas = [
+            f"Status: {status or '—'}",
+            f"Código de rastreio: {codigo or '—'}",
+        ]
+        if tracking_url:
+            linhas.append(f"URL de rastreio: {tracking_url}")
+        messagebox.showinfo(
+            "FRS Logística", "\n".join(linhas), parent=self
+        )
+
+    def _acao_imprimir_etiqueta_pdv(self) -> None:
+        """Imprime a etiqueta em cache local do envio da venda PDV."""
+        envio = self._envio_atual_pdv()
+        if not envio:
+            messagebox.showwarning(
+                "FRS Logística",
+                "Nenhum envio contratado para esta venda.",
+                parent=self,
+            )
+            return
+        provider = str(envio.get("provider") or "")
+        envio_id_externo = str(envio.get("provider_shipment_id") or "")
+        if not envio_id_externo:
+            messagebox.showerror(
+                "FRS Logística",
+                "O envio não possui identificador externo.",
+                parent=self,
+            )
+            return
+        from core.logistica.impressao_etiqueta import (
+            caminho_etiqueta_local,
+            baixar_etiqueta,
+            visualizar_etiqueta,
+            imprimir_etiqueta,
+        )
+
+        caminho = caminho_etiqueta_local(provider, envio_id_externo)
+        if not caminho:
+            tracking_url = str(
+                envio.get("label_url") or envio.get("tracking_url") or ""
+            ).strip()
+            if not tracking_url:
+                messagebox.showwarning(
+                    "FRS Logística",
+                    "Nenhuma etiqueta em cache. Gere a etiqueta primeiro.",
+                    parent=self,
+                )
+                return
+            try:
+                arquivo = baixar_etiqueta(
+                    tracking_url, provider, envio_id_externo
+                )
+                caminho = arquivo["caminho"]
+            except Exception as exc:
+                messagebox.showerror(
+                    "FRS Logística",
+                    f"Falha ao baixar etiqueta para impressão: {exc}",
+                    parent=self,
+                )
+                return
+        try:
+            visualizar_etiqueta(caminho)
+            imprimir_etiqueta(caminho)
+            messagebox.showinfo(
+                "FRS Logística",
+                f"Etiqueta enviada para impressão: {caminho}",
+                parent=self,
+            )
+        except Exception as exc:
+            messagebox.showerror(
+                "FRS Logística",
+                f"Falha ao imprimir etiqueta: {exc}",
+                parent=self,
+            )
+
+    def _estado_frete_pdv_recuperado(self):
+        from core.logistica.pdv_integration import (
+            obter_estado_logistica_pdv,
+            reivindicar_rascunho_pdv_para_recuperacao,
+            reivindicar_rascunho_persistente,
+        )
+
+        draft_atual = str(getattr(self, "_operacao_venda_id", "") or "")
+        if str(getattr(self, "_frete_operation_id", "") or "") and draft_atual:
+            claim = reivindicar_rascunho_persistente(
+                draft_atual, self._frete_claim_owner
+            )
+            draft = draft_atual
+        else:
+            claim = reivindicar_rascunho_pdv_para_recuperacao(
+                self._frete_claim_owner
+            )
+            draft = str((claim or {}).get("draft_operation_id") or "")
+        if claim:
+            self._frete_claim_token = str(claim.get("owner_token") or "")
+            self._frete_claim_version = int(
+                claim.get("fencing_version") or 0
+            )
+        return obter_estado_logistica_pdv(draft) if draft else None
+
+    def _conciliar_frete_pdv_pendente(self, estado):
+        from core.logistica.pdv_integration import (
+            conciliar_contratacao_pdv,
+        )
+
+        operation_id = str(estado.get("operation_id") or "")
+        if not operation_id:
+            return False
+        confirmado = messagebox.askyesno(
+            "FRS Logística",
+            (
+                "Existe uma contratação logística do PDV pendente ou incerta. "
+                "Não será criada nova etiqueta. Deseja conciliar a identificação "
+                "confirmada no painel do provedor?"
+            ),
+            parent=self,
+        )
+        if not confirmado:
+            return False
+        provider_id = simpledialog.askstring(
+            "Conciliar frete do PDV",
+            "Identificador externo confirmado no painel do provedor:",
+            parent=self,
+        )
+        if not str(provider_id or "").strip():
+            return False
+        justificativa = simpledialog.askstring(
+            "Conciliar frete do PDV",
+            "Justificativa da conciliação:",
+            parent=self,
+        )
+        if not str(justificativa or "").strip():
+            messagebox.showwarning(
+                "FRS Logística",
+                "Informe uma justificativa para conciliar a operação.",
+                parent=self,
+            )
+            return False
+        usuario = str(
+            getattr(
+                getattr(self, "master", None),
+                "usuario",
+                getattr(self, "usuario", ""),
+            )
+            or ""
+        ).strip()
+        if not usuario:
+            usuario = simpledialog.askstring(
+                "Conciliar frete do PDV",
+                "Usuário responsável pela confirmação:",
+                parent=self,
+            )
+        if not str(usuario or "").strip():
+            return False
+        role = str(
+            getattr(
+                getattr(self, "master", None),
+                "role",
+                getattr(self, "role", ""),
+            )
+            or ""
+        ).strip().upper()
+        try:
+            resultado = conciliar_contratacao_pdv(
+                operation_id,
+                str(provider_id),
+                role,
+                confirmado_por=str(usuario),
+                justificativa=str(justificativa),
+                claim_token=self._frete_claim_token,
+                claim_fencing_version=self._frete_claim_version,
+            )
+        except Exception as exc:
+            messagebox.showerror(
+                "FRS Logística",
+                f"Não foi possível conciliar a operação: {exc}",
+                parent=self,
+            )
+            return False
+        payload = dict(estado.get("payload") or {})
+        self._frete_operation_id = operation_id
+        self._frete_contexto = dict(payload.get("draft_context") or {})
+        self._frete_cliente = dict(payload.get("cliente_venda") or {})
+        self._frete_destinatario = dict(payload.get("destinatario") or {})
+        self._frete_context_hash = str(
+            estado.get("operacao", {}).get("draft_context_hash")
+            or payload.get("draft_context_hash")
+            or ""
+        )
+        self._frete_envio_id = int(resultado["envio_id"])
+        cotacao = dict(payload.get("cotacao") or {})
+        valor = float(resultado.get("valor_cobrado_cliente") or 0)
+        self._frete_cotacao = {**cotacao, "valor_cobrado_cliente": valor}
+        self._frete_modalidade = "TRANSPORTADORA"
+        self._frete_cobrado = valor
+        self.ent_frete.delete(0, "end")
+        self.ent_frete.insert(0, f"{valor:.2f}")
+        if hasattr(self, "_atualizar_indicador_frete"):
+            self._atualizar_indicador_frete()
+        self._atualizar_resumo()
+        messagebox.showinfo(
+            "FRS Logística",
+            "Frete conciliado sem nova contratação. "
+            "Finalize a venda para concluir o vínculo.",
+            parent=self,
+        )
+        return True
+
+    def _snapshot_rascunho_pdv(self):
+        return {
+            "draft_operation_id": str(self._operacao_venda_id),
+            "items": [dict(item) for item in self._carrinho],
+            "payments": [dict(item) for item in self._pagamentos],
+            "orcamento_vinculado": dict(self._orcamento_vinculado or {}),
+            "cliente_frete": dict(
+                getattr(self, "_frete_cliente", None) or {}
+            ),
+            "destinatario_frete": dict(
+                getattr(self, "_frete_destinatario", None) or {}
+            ),
+            "metodo_pagamento": str(self._metodo_pagamento or "DINHEIRO"),
+            "desconto": str(self.ent_desconto.get() or "0")
+            if hasattr(self, "ent_desconto")
+            else "0",
+        }
+
+    def _rotulo_cliente_destinatario_frete(self):
+        cliente = dict(getattr(self, "_frete_cliente", None) or {})
+        destinatario = dict(getattr(self, "_frete_destinatario", None) or {})
+        comprador = str(cliente.get("nome") or "").strip()
+        destinatario_nome = str(
+            destinatario.get("nome") or destinatario.get("name") or ""
+        ).strip()
+        partes = []
+        if comprador:
+            partes.append(f"Cliente da venda: {comprador}")
+        if destinatario_nome:
+            partes.append(f"Destinatário: {destinatario_nome}")
+        return " | ".join(partes) or "Selecione o cliente e confirme o destinatário."
+
+    def _destinatario_de_cliente_pdv(self, cliente):
+        dados = dict(cliente or {})
+        return {
+            "cliente_id": int(dados.get("id") or 0) or None,
+            "nome": str(dados.get("nome") or "").strip(),
+            "telefone": str(dados.get("telefone") or "").strip(),
+            "cpf_cnpj": str(dados.get("cpf_cnpj") or "").strip(),
+            "email": str(dados.get("email") or "").strip(),
+            "cep": str(dados.get("cep") or "").strip(),
+            "rua": str(dados.get("rua") or "").strip(),
+            "numero": str(dados.get("numero") or "").strip(),
+            "complemento": str(dados.get("complemento") or "").strip(),
+            "bairro": str(dados.get("bairro") or "").strip(),
+            "cidade": str(dados.get("cidade") or "").strip(),
+            "estado": str(dados.get("estado") or "").strip(),
+        }
+
+    def _abrir_cliente_frete_pdv(self, parent, label, ent_destino):
+        from clientes import JanelaListaClientes
+
+        def selecionado(cliente):
+            if not isinstance(cliente, dict) or not cliente.get("id"):
+                return
+            dados = dict(cliente)
+            self._frete_cliente = dados
+            self._frete_destinatario = self._destinatario_de_cliente_pdv(
+                dados
+            )
+            anterior = dict(getattr(self, "_orcamento_vinculado", None) or {})
+            self._orcamento_vinculado = {
+                **anterior,
+                "cliente_id": int(dados["id"]),
+                "cliente": str(dados.get("nome") or ""),
+                "cliente_telefone": str(dados.get("telefone") or ""),
+                "cliente_endereco": self._formatar_endereco_destinatario(
+                    self._frete_destinatario
+                ),
+            }
+            ent_destino.delete(0, "end")
+            ent_destino.insert(
+                0, str(self._frete_destinatario.get("cep") or "")
+            )
+            label.configure(text=self._rotulo_cliente_destinatario_frete())
+
+        JanelaListaClientes(
+            parent,
+            on_cliente_escolhido=selecionado,
+            modo_pdv_logistica=True,
+        )
+
+    def _editar_destinatario_frete_pdv(self, parent, label, ent_destino):
+        cliente = dict(
+            getattr(self, "_frete_destinatario", None)
+            or getattr(self, "_frete_cliente", None)
+            or {}
+        )
+        win = ctk.CTkToplevel(parent)
+        win.title("Destinatário do frete")
+        win.geometry("560x560")
+        win.grab_set()
+        campos = ctk.CTkFrame(win)
+        campos.pack(fill="both", expand=True, padx=12, pady=12)
+        nomes = (
+            ("nome", "Nome"),
+            ("telefone", "Telefone"),
+            ("cpf_cnpj", "CPF/CNPJ"),
+            ("email", "E-mail"),
+            ("cep", "CEP"),
+            ("rua", "Rua"),
+            ("numero", "Número"),
+            ("complemento", "Complemento"),
+            ("bairro", "Bairro"),
+            ("cidade", "Cidade"),
+            ("estado", "UF"),
+        )
+        entradas = {}
+        for indice, (chave, rotulo) in enumerate(nomes):
+            ctk.CTkLabel(campos, text=rotulo, anchor="w").grid(
+                row=indice, column=0, padx=8, pady=4, sticky="w"
+            )
+            entrada = ctk.CTkEntry(campos, width=360)
+            entrada.grid(
+                row=indice, column=1, padx=8, pady=4, sticky="ew"
+            )
+            entrada.insert(0, str(cliente.get(chave) or ""))
+            entradas[chave] = entrada
+
+        def salvar_destinatario():
+            dados = {
+                chave: str(entrada.get() or "").strip()
+                for chave, entrada in entradas.items()
+            }
+            dados["cliente_id"] = cliente.get("cliente_id") or cliente.get("id")
+            from core.logistica.pdv_integration import (
+                validar_destinatario_pdv,
+            )
+
+            pendentes = validar_destinatario_pdv(dados)
+            if pendentes:
+                messagebox.showwarning(
+                    "Destinatário",
+                    "Complete antes de contratar: " + ", ".join(pendentes),
+                    parent=win,
+                )
+                return
+            self._frete_destinatario = dados
+            ent_destino.delete(0, "end")
+            ent_destino.insert(0, dados["cep"])
+            label.configure(text=self._rotulo_cliente_destinatario_frete())
+            win.destroy()
+
+        botoes = ctk.CTkFrame(win, fg_color="transparent")
+        botoes.pack(fill="x", padx=12, pady=(0, 12))
+        ctk.CTkButton(
+            botoes,
+            text="USAR DESTINATÁRIO",
+            fg_color="#2980b9",
+            command=salvar_destinatario,
+        ).pack(side="left")
+        ctk.CTkButton(
+            botoes,
+            text="CANCELAR",
+            fg_color="#7f8c8d",
+            command=win.destroy,
+        ).pack(side="right")
+
+    def _formatar_endereco_destinatario(self, destinatario):
+        dados = dict(destinatario or {})
+        partes = [
+            str(dados.get("rua") or "").strip(),
+            str(dados.get("numero") or "").strip(),
+            str(dados.get("complemento") or "").strip(),
+            str(dados.get("bairro") or "").strip(),
+            str(dados.get("cidade") or "").strip(),
+            str(dados.get("estado") or "").strip(),
+            str(dados.get("cep") or "").strip(),
+        ]
+        return ", ".join(parte for parte in partes if parte)
 
     def _validar_desconto(self):
         texto = (self.ent_desconto.get() or "").strip()
@@ -2060,11 +3463,38 @@ class FrmPDV(ctk.CTkToplevel):
             self._carrinho.pop(idx)
             self._renderizar_carrinho()
 
+    def _remover_pagamento_selecionado(self):
+        sel = self.tree_pagamentos.selection()
+        if not sel:
+            messagebox.showwarning("PDV", "Selecione um pagamento na lista para remover.", parent=self)
+            return
+        idx = int(sel[0]) - 1
+        if 0 <= idx < len(self._pagamentos):
+            self._pagamentos.pop(idx)
+            self._renderizar_pagamentos()
+            self._atualizar_resumo()
+            self._focar_busca()
+
+    def _resetar_estado_frete(self):
+        self._operacao_venda_id = uuid.uuid4().hex
+        self._frete_cobrado = 0.0
+        self._frete_modalidade = "RETIRADA"
+        self._frete_envio_id = None
+        self._frete_cotacao = None
+        self._frete_operation_id = None
+        self._frete_contexto = None
+        self._frete_context_hash = ""
+        self._frete_cliente = None
+        self._frete_destinatario = None
+        self._frete_claim_token = ""
+        self._frete_claim_version = 0
+
     def _limpar_venda(self):
         self._carrinho = []
         self._pagamentos = []
         self._orcamento_vinculado = None
         self._metodo_pagamento = "DINHEIRO"
+        self._resetar_estado_frete()
         self._limpar_item_preselecionado()
         self.seg_pagamento.set("DINHEIRO")
         self.ent_qtd.delete(0, "end")
@@ -2073,10 +3503,18 @@ class FrmPDV(ctk.CTkToplevel):
         self.ent_valor_pagamento.delete(0, "end")
         self.ent_desconto.delete(0, "end")
         self.ent_desconto.insert(0, "0")
+        self.ent_frete.delete(0, "end")
+        self.ent_frete.insert(0, "0")
         self._renderizar_carrinho()
         self._renderizar_pagamentos()
+        if hasattr(self, "_atualizar_indicador_frete"):
+            self._atualizar_indicador_frete()
         self._atualizar_resumo()
         self._focar_busca()
+        if hasattr(self, "_atualizar_estado_acoes_pos_venda"):
+            self._atualizar_estado_acoes_pos_venda(False)
+        elif hasattr(self, "btn_imprimir_cupom"):
+            self.btn_imprimir_cupom.configure(state="disabled")
 
     def _proximo_numero_venda(self):
         with get_db_connection() as conn:
@@ -2107,9 +3545,14 @@ class FrmPDV(ctk.CTkToplevel):
     def _snapshot_venda(self):
         subtotal = self._total_itens()
         desconto = self._total_desconto()
+        frete = float(max(_valor_monetario(getattr(self, "_frete_cobrado", 0.0)), Decimal("0")))
         total_liquido = self._total_liquido()
         formas = sorted({_normalizar_texto_pagamento(p.get("metodo") or "") for p in self._pagamentos if p.get("metodo")})
         forma_pagamento = "MISTO" if len(formas) > 1 else (formas[0] if formas else _normalizar_texto_pagamento(self._metodo_pagamento))
+        orc_vinculado = dict(getattr(self, "_orcamento_vinculado", None) or {})
+        frete_cliente = dict(getattr(self, "_frete_cliente", None) or {})
+        cliente_nome = str(orc_vinculado.get("cliente") or frete_cliente.get("nome") or "").strip()
+        operacao_venda_id = str(getattr(self, "_operacao_venda_id", "") or "")
         return {
             "sale_id": None,
             "daily_seq": None,
@@ -2119,13 +3562,25 @@ class FrmPDV(ctk.CTkToplevel):
             "payment_method": self._pagamentos_descricao(),
             "total_bruto": subtotal,
             "desconto": desconto,
+            "frete": frete,
+            "frete_modalidade": str(getattr(self, "_frete_modalidade", "RETIRADA") or "RETIRADA"),
+            "frete_envio_id": getattr(self, "_frete_envio_id", None),
+            "frete_operation_id": str(getattr(self, "_frete_operation_id", "") or ""),
+            "frete_context_hash": str(getattr(self, "_frete_context_hash", "") or ""),
+            "frete_contexto": deepcopy(getattr(self, "_frete_contexto", None)),
+            "frete_claim_token": str(getattr(self, "_frete_claim_token", "") or ""),
+            "frete_claim_version": int(getattr(self, "_frete_claim_version", 0) or 0),
+            "frete_cliente": frete_cliente or None,
+            "frete_destinatario": deepcopy(getattr(self, "_frete_destinatario", None)),
+            "operation_id": operacao_venda_id,
+            "draft_operation_id": operacao_venda_id,
             "total": total_liquido,
             "total_pago": self._total_pago(),
             "troco": float(max(_valor_monetario(self._total_pago()) - _valor_monetario(total_liquido), Decimal("0"))),
             "items": [dict(i) for i in self._carrinho],
             "payments": [dict(p) for p in self._pagamentos],
-            "orcamento_vinculado": dict(self._orcamento_vinculado or {}),
-            "cliente": str((self._orcamento_vinculado or {}).get("cliente") or ""),
+            "orcamento_vinculado": orc_vinculado,
+            "cliente": cliente_nome,
         }
 
     def _base_venda_para_saida(self):
@@ -2137,14 +3592,28 @@ class FrmPDV(ctk.CTkToplevel):
 
     def _montar_ticket_nao_fiscal(self, venda):
         dados = obter_dados_oficina()
+        nome_oficina = (dados.get("nome_oficina") or "OFICINA DE PESCA").upper()
+        cnpj = dados.get("cnpj_oficina") or ""
+        endereco = dados.get("endereco_oficina") or ""
+        telefone = dados.get("telefone_oficina") or ""
         linhas = [
-            (dados.get("nome_oficina") or "OFICINA DE PESCA").upper(),
-            "COMPROVANTE NAO FISCAL",
+            nome_oficina,
+            "CUPOM NAO FISCAL",
+            "-" * 42,
+        ]
+        if cnpj:
+            linhas.append(f"CNPJ: {cnpj}")
+        if endereco:
+            linhas.append(f"End: {endereco}")
+        if telefone:
+            linhas.append(f"Tel: {telefone}")
+        linhas.extend([
+            "-" * 42,
             (f"Venda: {venda['sale_id']}  Dia: {int(venda.get('daily_seq') or 0):03d}"
              if venda.get("sale_id") is not None else "VENDA EM ANDAMENTO"),
             f"Data: {venda['date']}",
             "-" * 42,
-        ]
+        ])
 
         for item in venda["items"]:
             qtd = int(item.get("quantidade") or 1)
@@ -2155,6 +3624,8 @@ class FrmPDV(ctk.CTkToplevel):
             linhas.append(f"  UN {un:.2f}  TOTAL {total:.2f}")
 
         linhas.append("-" * 42)
+        if float(venda.get("frete") or 0) > 0:
+            linhas.append(f"FRETE: R$ {float(venda.get('frete') or 0):.2f}")
         for pag in venda.get("payments", []):
             linhas.append(f"{pag.get('metodo')}: R$ {float(pag.get('valor') or 0):.2f}")
 
@@ -2165,6 +3636,7 @@ class FrmPDV(ctk.CTkToplevel):
                 f"PAGO: R$ {float(venda.get('total_pago') or 0):.2f}",
                 f"TROCO: R$ {float(venda.get('troco') or 0):.2f}",
                 "NAO E DOCUMENTO FISCAL",
+                "CUPOM NAO FISCAL - SEM VALOR FISCAL",
             ]
         )
         return "\n".join(linhas)
@@ -2172,64 +3644,129 @@ class FrmPDV(ctk.CTkToplevel):
     def _build_escpos_payload(self, texto_ticket):
         return b"\x1b@" + texto_ticket.encode("cp850", errors="replace") + b"\n\n\x1dV\x00"
 
-    def _print_thermal_escpos(self, payload):
-        pasta = Path(os.path.dirname(CAMINHO_BANCO)) / "pdv_comprovantes"
-        pasta.mkdir(parents=True, exist_ok=True)
-        fallback_file = pasta / f"escpos_{datetime.now().strftime('%Y%m%d_%H%M%S')}.bin"
-
-        target_override = os.environ.get("PDV_IMPRESSORA_PORTA", "").strip()
-        if target_override:
-            try:
-                if target_override.upper().startswith("COM"):
-                    import serial  # type: ignore
-
-                    with serial.Serial(target_override, 9600, timeout=2) as ser:
-                        ser.write(payload)
-                    return {"ok": True, "target": target_override, "job": None, "fallback": None}
-                with open(target_override, "wb") as f:
-                    f.write(payload)
-                return {"ok": True, "target": target_override, "job": None, "fallback": None}
-            except Exception:
-                pass
-
+    def _print_windows_native(self, texto_ticket):
+        """Tenta imprimir usando o mecanismo nativo do Windows (modo TEXT)."""
         try:
             import win32print  # type: ignore
+        except Exception:
+            return {"ok": False, "error": "win32print nao disponivel"}
 
+        try:
             target = win32print.GetDefaultPrinter()
+            if not target:
+                return {"ok": False, "error": "Nenhuma impressora padrao configurada"}
+
             hprinter = win32print.OpenPrinter(target)
             try:
-                job = win32print.StartDocPrinter(hprinter, 1, ("Comprovante Oficina de Pesca", "", "RAW"))
+                # Usar modo TEXT para deixar o driver do Windows formatar
+                job = win32print.StartDocPrinter(hprinter, 1, ("Comprovante Oficina de Pesca", "", "TEXT"))
                 win32print.StartPagePrinter(hprinter)
-                win32print.WritePrinter(hprinter, payload)
+                # Enviar o texto direto (Windows cuida da conversao para a impressora)
+                texto_bytes = texto_ticket.encode("cp1252", errors="replace")
+                win32print.WritePrinter(hprinter, texto_bytes)
                 win32print.EndPagePrinter(hprinter)
                 win32print.EndDocPrinter(hprinter)
                 return {"ok": True, "target": target, "job": job, "fallback": None}
             finally:
                 win32print.ClosePrinter(hprinter)
-        except Exception:
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def _gerar_pdf_cupom(self, texto_ticket, caminho_pdf):
+        """Gera PDF do cupom usando reportlab."""
+        if not _REPORTLAB_OK:
+            return {"ok": False, "error": "reportlab nao disponivel"}
+
+        try:
+            from reportlab.lib.pagesizes import A4
+            from reportlab.pdfgen import canvas
+            from reportlab.lib.units import mm
+
+            c = canvas.Canvas(caminho_pdf, pagesize=A4)
+            width, height = A4
+
+            # Configurar fonte monoespaçada para cupom
+            c.setFont("Courier", 10)
+            y = height - 20 * mm
+
+            for linha in texto_ticket.split("\n"):
+                if y < 15 * mm:
+                    c.showPage()
+                    c.setFont("Courier", 10)
+                    y = height - 20 * mm
+                c.drawString(15 * mm, y, linha)
+                y -= 5 * mm
+
+            c.save()
+            return {"ok": True, "caminho": caminho_pdf}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def _salvar_pdf_com_dialogo(self, texto_ticket):
+        """Abre dialogo para usuario escolher onde salvar o PDF."""
+        try:
+            caminho = filedialog.asksaveasfilename(
+                parent=self,
+                title="Salvar Cupom como PDF",
+                defaultextension=".pdf",
+                filetypes=[("PDF", "*.pdf"), ("Todos os arquivos", "*.*")],
+                initialfile=f"cupom_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf",
+            )
+            if not caminho:
+                return {"ok": False, "error": "Usuario cancelou", "cancelled": True}
+
+            return self._gerar_pdf_cupom(texto_ticket, caminho)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def _fallback_arquivo_fixo(self, payload_escpos):
+        """Ultimo recurso: salva arquivo RAW em pasta fixa."""
+        try:
+            pasta = Path(os.path.dirname(CAMINHO_BANCO)) / "pdv_comprovantes"
+            pasta.mkdir(parents=True, exist_ok=True)
+            fallback_file = pasta / f"escpos_{datetime.now().strftime('%Y%m%d_%H%M%S')}.bin"
             with open(fallback_file, "wb") as f:
-                f.write(payload)
-            return {"ok": False, "target": None, "job": None, "fallback": str(fallback_file)}
+                f.write(payload_escpos)
+            return {"ok": True, "target": None, "job": None, "fallback": str(fallback_file)}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
     def _imprimir_cupom_background(self, venda):
-        ticket = self._montar_ticket_nao_fiscal(venda)
-        payload = self._build_escpos_payload(ticket)
+        texto_ticket = self._montar_ticket_nao_fiscal(venda)
+        payload_escpos = self._build_escpos_payload(texto_ticket)
 
         def worker():
-            result = self._print_thermal_escpos(payload)
+            # 1. Tentar impressao nativa do Windows (modo TEXT)
+            result = self._print_windows_native(texto_ticket)
+
+            # 2. Se falhar, tentar gerar PDF com dialogo de salvamento
             if not result.get("ok"):
-                try:
-                    self.after(
-                        0,
-                        lambda: messagebox.showwarning(
-                            "PDV",
-                            "Cupom nao enviado para impressora.\n"
-                            f"Arquivo RAW salvo em:\n{result.get('fallback')}",
-                            parent=self,
-                        ),
-                    )
-                except Exception:
-                    pass
+                pdf_result = self._salvar_pdf_com_dialogo(texto_ticket)
+                if pdf_result.get("ok"):
+                    result = {"ok": True, "target": "PDF", "job": None, "fallback": None, "pdf_path": pdf_result.get("caminho")}
+                elif pdf_result.get("cancelled"):
+                    # Usuario cancelou - nao mostra erro, apenas nao imprime
+                    result = {"ok": False, "error": "Usuario cancelou salvamento do PDF", "cancelled": True}
+                else:
+                    # 3. Ultimo recurso: arquivo RAW em pasta fixa
+                    fallback = self._fallback_arquivo_fixo(payload_escpos)
+                    if fallback.get("ok"):
+                        result = fallback
+                    else:
+                        result = {"ok": False, "error": f"Falha total: {fallback.get('error')}"}
+
+            # Mostrar resultado na thread principal
+            if result.get("ok"):
+                msg = f"Cupom enviado para {result.get('target', 'impressora')}"
+                if result.get("pdf_path"):
+                    msg += f"\nPDF salvo em: {result['pdf_path']}"
+                self.after(0, lambda: messagebox.showinfo("PDV", msg, parent=self))
+            elif not result.get("cancelled"):
+                self.after(0, lambda: messagebox.showwarning(
+                    "PDV",
+                    f"Falha ao imprimir cupom:\n{result.get('error', 'Erro desconhecido')}",
+                    parent=self
+                ))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2243,17 +3780,10 @@ class FrmPDV(ctk.CTkToplevel):
             cur.execute("PRAGMA table_info(produtos)")
             cols = {str(r[1]).lower() for r in cur.fetchall()}
 
-            col_ncm = "ncm" if "ncm" in cols else None
-            col_cfop = "cfop" if "cfop" in cols else None
-            col_aliq = "aliquota_icms" if "aliquota_icms" in cols else None
-
-            campos = ["id"]
-            if col_ncm:
-                campos.append(col_ncm)
-            if col_cfop:
-                campos.append(col_cfop)
-            if col_aliq:
-                campos.append(col_aliq)
+            campos = ["id"] + [
+                campo for campo in ("ncm", "cfop", "unidade", "origem", "cst", "csosn", "pis_cst", "cofins_cst")
+                if campo in cols
+            ]
 
             placeholders = ",".join("?" for _ in produto_ids)
             cur.execute(
@@ -2263,124 +3793,143 @@ class FrmPDV(ctk.CTkToplevel):
 
             mapa = {}
             for row in cur.fetchall():
-                idx = 1
                 pid = int(row[0])
-                ncm = str(row[idx]) if col_ncm else "00000000"
-                if col_ncm:
-                    idx += 1
-                cfop = str(row[idx]) if col_cfop else "5102"
-                if col_cfop:
-                    idx += 1
-                aliq = float(row[idx] or 0) if col_aliq else 0.0
-                mapa[pid] = {
-                    "ncm": (ncm or "00000000").strip(),
-                    "cfop": (cfop or "5102").strip(),
-                    "aliquota_icms": aliq,
-                }
+                mapa[pid] = {campo: row[indice] for indice, campo in enumerate(campos[1:], start=1)}
             return mapa
 
     def _validar_pre_emissao_fiscal(self, venda):
         orc = venda.get("orcamento_vinculado") or {}
-        cliente_id = int(orc.get("cliente_id") or 0) if str(orc.get("cliente_id") or "").strip() else 0
+        frete_cli = venda.get("frete_cliente") or {}
+        cliente_id_raw = orc.get("cliente_id") or frete_cli.get("id") or 0
+        cliente_id = int(cliente_id_raw) if str(cliente_id_raw or "").strip() else 0
         cliente = obter_cliente_por_id(cliente_id) if cliente_id > 0 else None
         if not cliente:
             cliente = obter_cliente_por_nome_telefone(
-                str(orc.get("cliente") or "").strip(),
-                str(orc.get("cliente_telefone") or "").strip(),
+                str(orc.get("cliente") or frete_cli.get("nome") or venda.get("cliente") or "").strip(),
+                str(orc.get("cliente_telefone") or frete_cli.get("telefone") or "").strip(),
             )
         if not cliente:
             cliente = {
-                "nome": str(orc.get("cliente") or "").strip(),
-                "cpf_cnpj": "",
-                "cep": "",
-                "rua": "",
-                "numero": "",
-                "cidade": "",
-                "estado": "",
+                "nome": str(orc.get("cliente") or frete_cli.get("nome") or venda.get("cliente") or "").strip(),
+                "cpf_cnpj": str(frete_cli.get("cpf_cnpj") or "").strip(),
+                "cep": str(frete_cli.get("cep") or "").strip(),
+                "rua": str(frete_cli.get("rua") or "").strip(),
+                "numero": str(frete_cli.get("numero") or "").strip(),
+                "cidade": str(frete_cli.get("cidade") or "").strip(),
+                "estado": str(frete_cli.get("estado") or "").strip(),
             }
 
-        return validar_pre_emissao_nota(
+        faltantes = validar_pre_emissao_nota(
             cliente=cliente,
             itens=list(venda.get("items") or []),
             tipo_documento="nfe",
         )
+        cfg = carregar_configuracao_fiscal()
+        params = cfg.parametros_gerais if isinstance(cfg.parametros_gerais, dict) else {}
+        if str(params.get("acbr_modo") or "").lower() != "lib":
+            faltantes.append("ACBrLibNFe selecionada como motor fiscal (Dados da Oficina → Configuração Fiscal)")
+        if str(cfg.ambiente or "").lower() not in {"homologacao", "homologação"}:
+            faltantes.append("Ambiente de homologação; produção permanece bloqueada")
+        if not bool(params.get("acbr_transmissao_homologacao_autorizada", False)):
+            faltantes.append("Autorização explícita para transmissão em homologação (Dados da Oficina)")
+        if str(params.get("modalidade_fiscal") or "nfe").lower() != "nfe":
+            faltantes.append("Modalidade NF-e; NFS-e não utiliza o emissor deste PDV")
+        for chave, rotulo in (
+            ("emitente_cnpj", "CNPJ do emitente"),
+            ("emitente_ie", "Inscrição estadual do emitente"),
+            ("acbr_certificado_a1_path", "Caminho do certificado A1"),
+        ):
+            if not str(params.get(chave) or "").strip():
+                faltantes.append(f"{rotulo} (Dados da Oficina → Configuração Fiscal)")
+        if not str(params.get("acbr_certificado_senha_dpapi") or "").startswith("dpapi:"):
+            faltantes.append("Senha do certificado A1 protegida neste Windows")
+        else:
+            certificado = str(params.get("acbr_certificado_a1_path") or "").strip()
+            try:
+                from core.fiscal.seguranca import revelar_senha_certificado, validar_certificado_a1
+
+                senha_certificado = revelar_senha_certificado(params["acbr_certificado_senha_dpapi"])
+                validacao_a1 = validar_certificado_a1(certificado, senha_certificado, str(params.get("emitente_cnpj") or ""))
+                if not validacao_a1.get("ok"):
+                    faltantes.append(str(validacao_a1.get("mensagem") or validacao_a1.get("motivo") or "Certificado A1 inválido"))
+            except Exception:
+                faltantes.append("Senha protegida ou certificado A1 inválido/não legível")
+        mapa_fiscal = self._obter_mapa_fiscal_produtos(venda)
+        itens_documento = []
+        for item in list(venda.get("items") or []):
+            item_documento = dict(item)
+            fiscal_item = mapa_fiscal.get(int(item.get("produto_id") or 0), {})
+            item_documento.update({chave: valor for chave, valor in fiscal_item.items() if chave not in item_documento})
+            item_documento["tributacao"] = dict(fiscal_item)
+            itens_documento.append(item_documento)
+        venda_documento = dict(venda)
+        venda_documento["destinatario_fiscal"] = dict(cliente or {})
+        venda_documento["items"] = itens_documento
+        faltantes.extend(validar_prerequisitos_documento_nfe(venda_documento, params))
+        if not str(venda.get("acbr_documento_ini") or "").strip():
+            faltantes.append("Documento ACBrLibNFe montado e validado a partir dos dados fiscais acima")
+        return list(dict.fromkeys(faltantes))
+
+    def _construir_operacao_central(self, venda: dict) -> dict:
+        """Constrói o dicionário operacao_origem para a Central Única a partir de uma venda PDV."""
+        # Cliente
+        orc = venda.get("orcamento_vinculado") or {}
+        frete_cli = venda.get("frete_cliente") or {}
+        cliente_id_raw = orc.get("cliente_id") or frete_cli.get("id") or 0
+        cliente_id = int(cliente_id_raw) if str(cliente_id_raw or "").strip() else 0
+        cliente = obter_cliente_por_id(cliente_id) if cliente_id > 0 else None
+        if not cliente:
+            cliente = obter_cliente_por_nome_telefone(
+                str(orc.get("cliente") or frete_cli.get("nome") or venda.get("cliente") or "").strip(),
+                str(orc.get("cliente_telefone") or frete_cli.get("telefone") or "").strip(),
+            )
+        if not cliente:
+            cliente = {
+                "nome": str(orc.get("cliente") or frete_cli.get("nome") or venda.get("cliente") or "").strip(),
+                "cpf_cnpj": str(frete_cli.get("cpf_cnpj") or "").strip(),
+                "cep": str(frete_cli.get("cep") or "").strip(),
+                "rua": str(frete_cli.get("rua") or "").strip(),
+                "numero": str(frete_cli.get("numero") or "").strip(),
+                "cidade": str(frete_cli.get("cidade") or "").strip(),
+                "estado": str(frete_cli.get("estado") or "").strip(),
+            }
+
+        # Itens
+        itens = []
+        for item in list(venda.get("items") or []):
+            itens.append({
+                "descricao": str(item.get("nome_produto") or "Item"),
+                "quantidade": float(item.get("quantidade") or 1),
+                "unidade": str(item.get("unidade") or "UN"),
+                "valor_unitario": float(item.get("preco_unitario") or 0),
+                "tipo": "produto",
+            })
+
+        # Estabelecimento ativo
+        estab = _obter_estabelecimento_ativo_para_venda(venda)
+        estab_id = estab.get("id", 1)
+
+        # Modalidade fiscal
+        cfg = carregar_configuracao_fiscal()
+        params = cfg.parametros_gerais if isinstance(cfg.parametros_gerais, dict) else {}
+        modalidade = str(params.get("modalidade_fiscal") or "nfe").lower()
+
+        return {
+            "origem_tipo": "PDV",
+            "origem_id": int(venda.get("sale_id") or 0),
+            "estabelecimento_id": estab_id,
+            "modalidade_fiscal": modalidade,
+            "cliente": cliente,
+            "itens": itens,
+            "payment_method": venda.get("payment_method", "A DEFINIR"),
+        }
 
     def _gerar_xml_fiscal(self, venda):
-        pasta = Path("C:/PDV/XML_SAIDA")
-        pasta.mkdir(parents=True, exist_ok=True)
-
-        dados = obter_dados_oficina()
-        fiscal_prod = self._obter_mapa_fiscal_produtos(venda)
-
-        root = ET.Element("FiscalSale")
-        ET.SubElement(root, "SaleId").text = str(venda.get("sale_id") or "0")
-        ET.SubElement(root, "DateTime").text = str(venda.get("date") or datetime.now().strftime("%d/%m/%Y %H:%M"))
-        ET.SubElement(root, "CompanyName").text = str(dados.get("nome_oficina") or "OFICINA DE PESCA")
-        ET.SubElement(root, "PaymentMethod").text = str(venda.get("payment_method") or "DINHEIRO")
-        ET.SubElement(root, "TotalValue").text = f"{float(venda.get('total') or 0):.2f}"
-
-        pagamentos_node = ET.SubElement(root, "Payments")
-        pagamentos = venda.get("payments") or []
-        if not pagamentos:
-            pagamentos = [{
-                "metodo": str(venda.get("payment_method") or "DINHEIRO"),
-                "valor": float(venda.get("total") or 0),
-            }]
-
-        # Espelhamento da estrutura oficial de mercado para NF-e/NFC-e: pag/detPag.
-        nfe_mirror = ET.SubElement(root, "NFe")
-        inf_nfe_mirror = ET.SubElement(nfe_mirror, "infNFe")
-        pag_mirror = ET.SubElement(inf_nfe_mirror, "pag")
-
-        for pag in pagamentos:
-            metodo_original = str(pag.get("metodo") or "")
-            tpag = _mapear_tpag_fiscal(metodo_original)
-            vpag = float(pag.get('valor') or 0)
-
-            no_pag = ET.SubElement(pagamentos_node, "Payment")
-            ET.SubElement(no_pag, "tPag").text = tpag
-            ET.SubElement(no_pag, "vPag").text = f"{vpag:.2f}"
-            if tpag == "99":
-                ET.SubElement(no_pag, "xPag").text = metodo_original or "OUTROS"
-
-            det_pag = ET.SubElement(pag_mirror, "detPag")
-            ET.SubElement(det_pag, "tPag").text = tpag
-            ET.SubElement(det_pag, "vPag").text = f"{vpag:.2f}"
-            if tpag == "99":
-                ET.SubElement(det_pag, "xPag").text = metodo_original or "OUTROS"
-
-        troco = float(venda.get("troco") or 0)
-        if troco > 0:
-            ET.SubElement(pag_mirror, "vTroco").text = f"{troco:.2f}"
-
-        itens_node = ET.SubElement(root, "Items")
-        for item in venda.get("items", []):
-            pid = int(item.get("produto_id") or 0)
-            fiscal = fiscal_prod.get(pid, {"ncm": "00000000", "cfop": "5102", "aliquota_icms": 0.0})
-
-            item_node = ET.SubElement(itens_node, "Item")
-            ET.SubElement(item_node, "ProductId").text = str(pid)
-            ET.SubElement(item_node, "Description").text = str(item.get("nome_produto") or "Item")
-            ET.SubElement(item_node, "NCM").text = str(fiscal.get("ncm") or "00000000")
-            ET.SubElement(item_node, "CFOP").text = str(fiscal.get("cfop") or "5102")
-            ET.SubElement(item_node, "Quantity").text = str(int(item.get("quantidade") or 1))
-            ET.SubElement(item_node, "UnitValue").text = f"{float(item.get('preco_unitario') or 0):.2f}"
-            ET.SubElement(item_node, "TotalValue").text = f"{float(item.get('total_item') or 0):.2f}"
-
-            impostos = ET.SubElement(item_node, "Taxes")
-            aliq = float(fiscal.get("aliquota_icms") or 0.0)
-            base = float(item.get("total_item") or 0)
-            valor_icms = base * (aliq / 100.0)
-            ET.SubElement(impostos, "ICMSAliquota").text = f"{aliq:.2f}"
-            ET.SubElement(impostos, "ICMSValue").text = f"{valor_icms:.2f}"
-
-        xml_bytes = ET.tostring(root, encoding="utf-8")
-        pretty = minidom.parseString(xml_bytes).toprettyxml(indent="  ", encoding="utf-8")
-
-        arquivo = pasta / f"venda_{int(venda.get('sale_id') or 0):05d}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xml"
-        with open(arquivo, "wb") as f:
-            f.write(pretty)
-        return str(arquivo)
+        """O XML legado FiscalSale n?o ? NF-e e n?o deve ser entregue como nota."""
+        faltantes = self._validar_pre_emissao_fiscal(venda or {})
+        if faltantes:
+            raise ValueError(formatar_mensagem_bloqueio_emissao(faltantes, tipo_documento="nfe"))
+        raise RuntimeError("A montagem de documento NF-e requer os dados fiscais pendentes validados; nenhum XML fict?cio foi gerado.")
 
     def _gerar_pdf_venda(self, venda):
         identificador = str(int(venda["sale_id"])).zfill(5) if venda.get("sale_id") is not None else "em_andamento"
@@ -2445,6 +3994,8 @@ class FrmPDV(ctk.CTkToplevel):
             linha(f"  Qtd: {int(item['quantidade'])}  Unit: {_fmt_moeda(item['preco_unitario'])}  Total: {_fmt_moeda(item['total_item'])}")
         linha(f"Subtotal: {_fmt_moeda(documento['total_bruto'])}")
         linha(f"Desconto: {_fmt_moeda(documento['desconto'])}")
+        if float(documento.get("frete") or 0) > 0:
+            linha(f"Frete: {_fmt_moeda(documento.get('frete') or 0)}")
         linha(f"TOTAL: {_fmt_moeda(documento['total'])}", True)
         if not orcamento:
             for pagamento in documento.get("payments", []):
@@ -2661,20 +4212,19 @@ class FrmPDV(ctk.CTkToplevel):
             return
         self._abrir_pdf_salvo(caminho)
 
-    def _gerar_xml_fiscal_da_tela(self):
-        venda = self._base_venda_para_saida()
+    def _emitir_nota_fiscal_venda(self, venda):
         if not venda:
             messagebox.showwarning("PDV", "Nenhuma venda disponivel para emitir nota fiscal.", parent=self)
-            return
+            return False
         if venda.get("sale_id") is None:
             messagebox.showwarning("PDV", "Finalize a venda antes de emitir nota fiscal.", parent=self)
-            return
+            return False
 
         faltantes = self._validar_pre_emissao_fiscal(venda)
         if faltantes:
             mensagem = formatar_mensagem_bloqueio_emissao(faltantes, tipo_documento="nfe")
             messagebox.showwarning("PDV", mensagem, parent=self)
-            return
+            return False
 
         status_motor = verificar_status_motor_fiscal()
         if not bool(status_motor.get("ok")):
@@ -2683,11 +4233,10 @@ class FrmPDV(ctk.CTkToplevel):
                 str(status_motor.get("mensagem") or "Motor fiscal não detectado. Verifique se o ACBrMonitor está aberto"),
                 parent=self,
             )
-            return
+            return False
 
         try:
             venda["fiscal_tipo"] = "nfe"
-            caminho = self._gerar_xml_fiscal(venda)
             retorno_fiscal = tentar_enviar_venda(venda)
             sale_id = int(venda.get("sale_id") or 0)
             if sale_id > 0:
@@ -2696,15 +4245,34 @@ class FrmPDV(ctk.CTkToplevel):
                 except Exception:
                     pass
 
-            if bool(retorno_fiscal and retorno_fiscal.get("ok")):
-                messagebox.showinfo("PDV", f"Nota fiscal emitida com sucesso:\n{caminho}", parent=self)
-            else:
-                msg = str((retorno_fiscal or {}).get("mensagem") or "")
-                motivo = str((retorno_fiscal or {}).get("motivo") or "retorno_fiscal_indisponivel")
-                corpo = msg or f"XML fiscal gerado, mas o envio ao ACBr não foi concluído.\nMotivo: {motivo}\nArquivo: {caminho}"
-                messagebox.showwarning("PDV", corpo, parent=self)
+            if _retorno_nfe_autorizada(retorno_fiscal):
+                protocolo = str(retorno_fiscal.get("nProt") or retorno_fiscal.get("protocolo") or "").strip()
+                venda["nProt"] = protocolo
+                venda["chave"] = str(retorno_fiscal.get("chave") or "").strip()
+                venda["arquivo_xml"] = str(retorno_fiscal.get("arquivo_xml") or "").strip()
+                messagebox.showinfo(
+                    "PDV",
+                    f"Nota autorizada pela SEFAZ. Protocolo: {protocolo}",
+                    parent=self,
+                )
+                if messagebox.askyesno("PDV", "Deseja imprimir o DANFE desta nota agora?", parent=self):
+                    self._imprimir_danfe_para_venda(venda)
+                return True
+            msg = str((retorno_fiscal or {}).get("mensagem") or "")
+            motivo = str((retorno_fiscal or {}).get("motivo") or "retorno_fiscal_indisponivel")
+            corpo = msg or (
+                "A autorização da SEFAZ não foi comprovada. A venda não deve ser considerada uma nota emitida.\n"
+                f"Motivo: {motivo}"
+            )
+            messagebox.showwarning("PDV", corpo, parent=self)
+            return False
         except Exception as e:
             messagebox.showerror("PDV", f"Erro ao emitir nota fiscal: {e}", parent=self)
+            return False
+
+    def _gerar_xml_fiscal_da_tela(self):
+        venda = self._base_venda_para_saida()
+        self._emitir_nota_fiscal_venda(venda)
 
     def _consultar_nota_fiscal_da_tela(self):
         venda = self._base_venda_para_saida()
@@ -2722,14 +4290,8 @@ class FrmPDV(ctk.CTkToplevel):
             corpo = str(retorno.get("mensagem") or retorno.get("motivo") or "Falha na consulta fiscal.")
             messagebox.showwarning("PDV", corpo, parent=self)
 
-    def _imprimir_danfe_fiscal_da_tela(self):
-        venda = self._base_venda_para_saida()
-        if not venda:
-            messagebox.showwarning("PDV", "Nenhuma venda disponível para imprimir DANFE.", parent=self)
-            return
-        if venda.get("sale_id") is None:
-            messagebox.showwarning("PDV", "Finalize a venda antes de imprimir DANFE.", parent=self)
-            return
+    def _imprimir_danfe_para_venda(self, venda):
+        venda = dict(venda or {})
         venda["fiscal_tipo"] = "nfe"
         retorno = imprimir_danfe_fiscal(venda)
         if bool(retorno.get("ok")):
@@ -2747,17 +4309,185 @@ class FrmPDV(ctk.CTkToplevel):
             corpo = str(retorno.get("mensagem") or retorno.get("motivo") or "Falha ao gerar DANFE.")
             messagebox.showwarning("PDV", corpo, parent=self)
 
+    def _imprimir_danfe_fiscal_da_tela(self):
+        venda = self._base_venda_para_saida()
+        if not venda:
+            messagebox.showwarning("PDV", "Nenhuma venda disponível para imprimir DANFE.", parent=self)
+            return
+        if venda.get("sale_id") is None:
+            messagebox.showwarning("PDV", "Finalize a venda antes de imprimir DANFE.", parent=self)
+            return
+        self._imprimir_danfe_para_venda(venda)
+
     def _imprimir_nao_fiscal_da_tela(self):
         venda = self._base_venda_para_saida()
         if not venda:
             messagebox.showwarning("PDV", "Nenhuma venda para impressao.", parent=self)
             return
+        if venda.get("sale_id") is None:
+            messagebox.showwarning(
+                "PDV", "Finalize a venda antes de imprimir o cupom nao fiscal.", parent=self
+            )
+            return
 
         self._imprimir_cupom_background(venda)
         messagebox.showinfo("PDV", "Impressao enviada em background.", parent=self)
 
-    def _imprimir_cupom_automatico(self, venda):
-        self._imprimir_cupom_background(venda)
+    def _exibir_opcoes_pos_venda(self, venda):
+        """Exibe pop-up pós-venda com 4 opções:
+        1. Imprimir cupom não fiscal
+        2. Emitir nota fiscal (abre portal NFF se portais, ou Central se ACBr)
+        3. Voltar à venda
+        4. Não imprimir
+        """
+        modalidade_emissao = obter_modalidade_emissao()
+
+        win = ctk.CTkToplevel(self)
+        win.title("Venda finalizada - Escolha uma opção")
+        win.geometry("420x420")
+        win.resizable(False, False)
+        win.configure(fg_color="#0f1720")
+        win.grab_set()
+        win.focus_force()
+
+        botoes = ctk.CTkFrame(win, fg_color="transparent")
+        botoes.pack(fill="x", padx=16, pady=(20, 20))
+
+        def fechar_e_focar():
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._focar_qtd()
+
+        def escolher_cupom_nao_fiscal():
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            try:
+                self._imprimir_cupom_background(venda)
+                messagebox.showinfo("PDV", "Cupom não fiscal enviado para impressão.", parent=self)
+            except Exception as exc:
+                messagebox.showwarning("PDV", f"Venda registrada, mas a impressão falhou: {exc}", parent=self)
+            self._focar_qtd()
+
+        def escolher_emitir_nota_fiscal():
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            
+            # Verificar modalidade e agir conforme configuração
+            modalidade = obter_modalidade_emissao()
+            if modalidade == "portais":
+                # SEM CERTIFICADO DIGITAL - abre o portal NFF no navegador padrão do SO
+                abrir_portal_oficial(
+                    "https://nff-emissor.svrs.rs.gov.br/",
+                    "Emissão NFC-e/NF-e - NFF Emissor Web",
+                    "• Emissão simplificada de NFC-e e NF-e\n"
+                    "• Acesse com seu gov.br (nível prata ou ouro)\n"
+                    "• Não requer certificado digital\n\n"
+                    "⚠️ AVAILABILIDADE: a primeira versão do Emissor Web da NFF foi disponibilizada "
+                    "prioritariamente para produtores rurais. Antes de emitir, confirme no portal se o "
+                    "módulo correspondente ao seu perfil (MEI/CNPJ) e à operação fiscal (venda/NF-e "
+                    "ou serviço/NFS-e) está disponível. Se o módulo não estiver disponível, utilize "
+                    "o aplicativo oficial NFF ou o Sefaz/SUV/Sistema Federal da prefeitura:\n"
+                    "  Android: Google Play Store → 'Nota Fiscal Fácil'\n"
+                    "  iOS: App Store → 'Nota Fiscal Fácil'\n\n"
+                    "Esta modalidade não utiliza ACBr nem a Central de Notas Fiscais.",
+                )
+            else:
+                # COM CERTIFICADO DIGITAL - Verificar licença antes de usar ACBr/Central
+                try:
+                    from core.logistica.acesso import exigir_licenca_fiscal, LicencaFiscalInativa
+                    exigir_licenca_fiscal()
+                except LicencaFiscalInativa as exc:
+                    messagebox.showwarning("RECURSO BLOQUEADO", str(exc), parent=self)
+                    self._focar_qtd()
+                    return
+                except Exception as e:
+                    messagebox.showerror("Erro de Licença", f"Erro ao verificar licença: {e}", parent=self)
+                    self._focar_qtd()
+                    return
+                
+                # COM CERTIFICADO DIGITAL - Usar ACBr/Central (fluxo original)
+                operacao = self._construir_operacao_central(venda)
+                central = abrir_central_notas_fiscais(
+                    self, 
+                    getattr(self, 'usuario', ''), 
+                    getattr(self, 'role', 'ADMIN'), 
+                    operacao
+                )
+                if central:
+                    central.focus_force()
+            self._focar_qtd()
+
+        def escolher_voltar_venda():
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            # Preservar a venda - não faz nada, apenas fecha o pop-up
+            # O usuário continua na tela do PDV com os dados da venda
+            self._focar_qtd()
+
+        def escolher_nao_imprimir():
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            # Concluir venda sem imprimir cupom nem abrir portal
+            self._focar_qtd()
+
+        # Botão 1: Imprimir cupom não fiscal
+        ctk.CTkButton(
+            botoes,
+            text="🖨️ IMPRIMIR CUPOM NÃO FISCAL",
+            height=44,
+            font=("Arial", 12, "bold"),
+            fg_color="#0ea5e9",
+            hover_color="#0284c7",
+            command=escolher_cupom_nao_fiscal,
+        ).pack(fill="x", pady=(0, 10))
+
+        # Botão 2: Emitir nota fiscal
+        ctk.CTkButton(
+            botoes,
+            text="📋 EMITIR NOTA FISCAL",
+            height=44,
+            font=("Arial", 12, "bold"),
+            fg_color="#8b5cf6",
+            hover_color="#7c3aed",
+            text_color="#0f1720",
+            command=escolher_emitir_nota_fiscal,
+        ).pack(fill="x", pady=(0, 10))
+
+        # Botão 3: Voltar à venda
+        ctk.CTkButton(
+            botoes,
+            text="↩️ VOLTAR À VENDA",
+            height=44,
+            font=("Arial", 12, "bold"),
+            fg_color="#f59e0b",
+            hover_color="#d97706",
+            text_color="#0f1720",
+            command=escolher_voltar_venda,
+        ).pack(fill="x", pady=(0, 10))
+
+        # Botão 4: Não imprimir
+        ctk.CTkButton(
+            botoes,
+            text="❌ NÃO IMPRIMIR / CONCLUIR SEM CUPOM",
+            height=40,
+            font=("Arial", 12, "bold"),
+            fg_color="#475569",
+            hover_color="#64748b",
+            command=escolher_nao_imprimir,
+        ).pack(fill="x")
+
+        win.bind("<Escape>", lambda _e: fechar_e_focar())
+        win.protocol("WM_DELETE_WINDOW", fechar_e_focar)
 
     def _resumo_fechamento_dia(self, data_base):
         total_vendas = Decimal("0")
@@ -2931,18 +4661,64 @@ class FrmPDV(ctk.CTkToplevel):
             return
 
         self._alternar_estado_finalizacao(True)
+        tem_logistica = False
         try:
             venda = self._snapshot_venda()
             with get_db_connection() as conn:
                 cur = conn.cursor()
                 cur.execute("BEGIN IMMEDIATE")
-                cur.execute(
-                    """
-                    INSERT INTO pdv_vendas (data, total, forma_pagamento, status)
-                    VALUES (?, ?, ?, 'aberto')
-                    """,
-                    (venda["date_only"], venda["total"], venda.get("forma_pagamento") or "DINHEIRO"),
+                tem_logistica = bool(
+                    cur.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='operacoes_logisticas' LIMIT 1"
+                    ).fetchone()
                 )
+                if tem_logistica:
+                    possui_frete_ou_rascunho = bool(
+                        venda.get("frete_operation_id")
+                        or venda.get("frete_envio_id")
+                        or str(venda.get("frete_modalidade") or "").upper() == "TRANSPORTADORA"
+                    )
+                    if not possui_frete_ou_rascunho and venda.get("draft_operation_id"):
+                        possui_frete_ou_rascunho = bool(
+                            cur.execute(
+                                "SELECT 1 FROM operacoes_logisticas "
+                                "WHERE source_type='PDV' AND source_id IS NULL "
+                                "AND draft_operation_id=? AND state NOT IN ('FALHA', 'CANCELADO') LIMIT 1",
+                                (venda["draft_operation_id"],),
+                            ).fetchone()
+                        )
+                    if possui_frete_ou_rascunho:
+                        from core.logistica.pdv_integration import validar_finalizacao_pdv
+
+                        validar_finalizacao_pdv(conn, venda)
+
+                cols_vendas = {
+                    str(row[1]).lower()
+                    for row in cur.execute("PRAGMA table_info(pdv_vendas)").fetchall()
+                }
+                if {"frete", "frete_modalidade", "frete_envio_id"} <= cols_vendas:
+                    cur.execute(
+                        """
+                        INSERT INTO pdv_vendas (data, total, forma_pagamento, status, frete, frete_modalidade, frete_envio_id)
+                        VALUES (?, ?, ?, 'aberto', ?, ?, ?)
+                        """,
+                        (
+                            venda["date_only"],
+                            venda["total"],
+                            venda.get("forma_pagamento") or "DINHEIRO",
+                            float(venda.get("frete") or 0.0),
+                            str(venda.get("frete_modalidade") or "RETIRADA"),
+                            venda.get("frete_envio_id"),
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO pdv_vendas (data, total, forma_pagamento, status)
+                        VALUES (?, ?, ?, 'aberto')
+                        """,
+                        (venda["date_only"], venda["total"], venda.get("forma_pagamento") or "DINHEIRO"),
+                    )
                 venda_id = int(cur.lastrowid or 0)
                 if venda_id <= 0:
                     raise RuntimeError("Falha ao gerar identificador da venda.")
@@ -3000,6 +4776,21 @@ class FrmPDV(ctk.CTkToplevel):
                         ),
                     )
 
+                if tem_logistica and venda.get("frete_operation_id") and venda.get("frete_envio_id"):
+                    from core.logistica.repository import vincular_operacao_a_venda
+
+                    vincular_operacao_a_venda(venda["frete_operation_id"], venda_id, conn=conn)
+                    cols_envio = {
+                        str(row[1]).lower()
+                        for row in cur.execute("PRAGMA table_info(envios)").fetchall()
+                    }
+                    if "source_id" in cols_envio:
+                        cur.execute(
+                            "UPDATE envios SET source_id = ? "
+                            "WHERE id = ? AND source_type = 'PDV' AND (source_id IS NULL OR source_id = ?)",
+                            (venda_id, int(venda["frete_envio_id"]), venda_id),
+                        )
+
                 cur.execute(
                     "CREATE TABLE IF NOT EXISTS pdv_documentos_venda "
                     "(venda_id INTEGER PRIMARY KEY, dados_json TEXT NOT NULL)"
@@ -3014,13 +4805,30 @@ class FrmPDV(ctk.CTkToplevel):
             return
         finally:
             self._alternar_estado_finalizacao(False)
+
+        if tem_logistica and venda.get("draft_operation_id") and venda.get("frete_operation_id"):
+            try:
+                from core.logistica.pdv_integration import concluir_rascunho_pdv
+
+                concluir_rascunho_pdv(
+                    str(venda["draft_operation_id"]),
+                    owner_token=str(venda.get("frete_claim_token") or ""),
+                    fencing_version=venda.get("frete_claim_version") or None,
+                )
+            except Exception:
+                pass
+
         self._ultima_venda = venda
         self._limpar_venda()
-        if bool(self._auto_impressao.get()):
-            try:
-                self._imprimir_cupom_automatico(venda)
-            except Exception as exc:
-                messagebox.showwarning("PDV", f"Venda registrada, mas a impressão falhou: {exc}", parent=self)
+        if hasattr(self, "_atualizar_estado_acoes_pos_venda"):
+            self._atualizar_estado_acoes_pos_venda(True)
+        elif hasattr(self, "btn_imprimir_cupom"):
+            self.btn_imprimir_cupom.configure(state="normal")
+
+        if bool(getattr(self, "tk", None)) and hasattr(self, "_exibir_opcoes_pos_venda"):
+            self._exibir_opcoes_pos_venda(venda)
+            return
+
         messagebox.showinfo(
             "PDV",
             f"Venda #{venda_id} finalizada com sucesso.\n"

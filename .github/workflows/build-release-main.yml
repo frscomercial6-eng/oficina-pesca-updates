@@ -2,7 +2,7 @@ name: Build e Release (main)
 
 on:
   push:
-    branches: ["main", "release/v1.0.67"]
+    branches: ["main", "release/v1.0.67", "release/v1.0.68"]
   workflow_dispatch:
 
 permissions:
@@ -34,7 +34,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $version = (Get-Content version.txt -Raw).Trim()
           $refs = @(git ls-remote origin "refs/tags/v$version" "refs/tags/v$version^{}")
-          if ($LASTEXITCODE -ne 0) { throw "Não foi possível verificar a tag remota." }
+          if ($LASTEXITCODE -ne 0) { throw "NÃ£o foi possÃ­vel verificar a tag remota." }
           if ($refs.Count -gt 0) {
             $hashes = @($refs | ForEach-Object { ($_ -split "\s+")[0] })
             if ($env:GITHUB_REF -eq "refs/heads/main" -and $hashes -contains $env:GITHUB_SHA) {
@@ -43,14 +43,14 @@ jobs:
             }
             if ($env:GITHUB_REF -eq "refs/heads/main") {
               $tagCommit = (git rev-parse "refs/tags/v$version^{commit}").Trim()
-              if ($LASTEXITCODE -ne 0) { throw "Não foi possível resolver o commit da tag." }
+              if ($LASTEXITCODE -ne 0) { throw "NÃ£o foi possÃ­vel resolver o commit da tag." }
               git merge-base --is-ancestor $tagCommit $env:GITHUB_SHA
-              if ($LASTEXITCODE -ne 0) { throw "O commit da release não é ancestral de main." }
+              if ($LASTEXITCODE -ne 0) { throw "O commit da release nÃ£o Ã© ancestral de main." }
               $changed = @(git diff --name-only $tagCommit $env:GITHUB_SHA)
-              if ($LASTEXITCODE -ne 0) { throw "Não foi possível validar os arquivos do canal." }
+              if ($LASTEXITCODE -ne 0) { throw "NÃ£o foi possÃ­vel validar os arquivos do canal." }
               $allowed = @("version.json", "versao.json", ".github/workflows/build-release-main.yml")
               if (@($changed | Where-Object { $_ -notin $allowed }).Count -gt 0) {
-                throw "A tag existente não corresponde ao commit ou à atualização do canal."
+                throw "A tag existente nÃ£o corresponde ao commit ou Ã  atualizaÃ§Ã£o do canal."
               }
               $a = Get-Content version.json -Raw | ConvertFrom-Json
               $b = Get-Content versao.json -Raw | ConvertFrom-Json
@@ -61,7 +61,7 @@ jobs:
               "run_build=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
               exit 0
             }
-            throw "A tag v$version já existe; publicação bloqueada."
+            throw "A tag v$version jÃ¡ existe; publicaÃ§Ã£o bloqueada."
           }
           "run_build=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
@@ -77,17 +77,17 @@ jobs:
         run: |
           choco install innosetup --no-progress -y
           if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
-            throw "Inno Setup (ISCC.exe) não encontrado após instalação."
+            throw "Inno Setup (ISCC.exe) nÃ£o encontrado apÃ³s instalaÃ§Ã£o."
           }
 
-      - name: Instalar dependências Python para build
+      - name: Instalar dependÃªncias Python para build
         if: steps.precheck.outputs.run_build == 'true'
         shell: pwsh
         run: |
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install pyinstaller pytest Jinja2 customtkinter pillow bcrypt fastapi uvicorn "python-jose[cryptography]" python-multipart firebase-admin google-api-python-client google-auth-oauthlib google-auth python-dotenv requests fpdf2 reportlab zeroconf "pypdf>=5.0,<7" "pypdfium2>=4.30" "ctranslate2>=4.0,<5" "sentencepiece>=0.2,<0.3"
 
-      - name: Testes locais de licença e regressões
+      - name: Testes locais de licenÃ§a e regressÃµes
         if: steps.precheck.outputs.run_build == 'true'
         shell: pwsh
         run: |
@@ -95,7 +95,7 @@ jobs:
           $testRoot = Join-Path $PWD "runtime_test_isolado/20261112_1015"
           New-Item -ItemType Directory -Force -Path (Join-Path $testRoot "user_data") | Out-Null
           python -c "import sqlite3, sys; sqlite3.connect(sys.argv[1]).close()" (Join-Path $testRoot "oficina_v1.0.66_test.db")
-          if ($LASTEXITCODE -ne 0) { throw "Falha ao criar banco sintético para os testes isolados." }
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao criar banco sintÃ©tico para os testes isolados." }
           $env:OFP_VALIDACAO_ISOLADA = "1"
           $env:OFP_DB_PATH = Join-Path $testRoot "oficina_v1.0.66_test.db"
           $env:LOCALAPPDATA = Join-Path $testRoot "user_data"
@@ -103,17 +103,17 @@ jobs:
           $env:PYTHONDONTWRITEBYTECODE = "1"
           python -m pytest -q --ignore=tests/test_api_auth.py --ignore=tests/test_menu_inicializacao.py --ignore=tests/test_rede_validacao.py
           if ($LASTEXITCODE -ne 0) {
-            throw "Testes locais/regressões falharam; build e publicação bloqueados."
+            throw "Testes locais/regressÃµes falharam; build e publicaÃ§Ã£o bloqueados."
           }
           python -m pytest -q tests/test_rede_validacao.py
           if ($LASTEXITCODE -ne 0) { throw "Testes de isolamento de rede falharam." }
           foreach ($perfil in @("ADMIN", "OFICINA", "VENDEDOR")) {
             python -m pytest -q tests/test_menu_inicializacao.py -k $perfil
-            if ($LASTEXITCODE -ne 0) { throw "Teste de inicialização do perfil $perfil falhou." }
+            if ($LASTEXITCODE -ne 0) { throw "Teste de inicializaÃ§Ã£o do perfil $perfil falhou." }
           }
-          Write-Host "Testes do Desktop executados. O teste API/Supabase é independente e não foi considerado aprovado."
+          Write-Host "Testes do Desktop executados. O teste API/Supabase Ã© independente e nÃ£o foi considerado aprovado."
 
-      - name: Build Windows (exe + instalador + zip portátil)
+      - name: Build Windows (exe + instalador + zip portÃ¡til)
         if: steps.precheck.outputs.run_build == 'true'
         shell: pwsh
         run: |
@@ -128,31 +128,31 @@ jobs:
           with open("config.cfg", "w", encoding="utf-8") as arquivo:
               cfg.write(arquivo)
           '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw "Falha ao preparar configuração sem dados pessoais." }
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao preparar configuraÃ§Ã£o sem dados pessoais." }
           cmd /c "chcp 65001>nul && python mestre_build.py --auto --no-bump --no-git --target windows > build_ci.log 2>&1"
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "Build falhou. Últimas linhas do log:"
+            Write-Host "Build falhou. Ãšltimas linhas do log:"
             if (Test-Path "build_ci.log") {
               Get-Content "build_ci.log" -Tail 250
             }
             exit $LASTEXITCODE
           }
 
-      - name: Instalar em diretório isolado e validar artefatos Windows
+      - name: Instalar em diretÃ³rio isolado e validar artefatos Windows
         if: steps.precheck.outputs.run_build == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $installer = (Resolve-Path "PACOTE_ENVIO/Oficina_Pesca_Instalador.exe").Path
           $oldInstaller = Join-Path $env:RUNNER_TEMP "ofp-v166.exe"
-          Invoke-WebRequest -Uri "https://github.com/frscomercial6-eng/oficina-pesca-updates/releases/download/v1.0.66/Oficina_Pesca_Instalador.exe" -OutFile $oldInstaller
-          if ((Get-FileHash -LiteralPath $oldInstaller -Algorithm SHA256).Hash -ne "EEC9093B21C5E2B3C628764D689203AE461C3C77BF575368E3BDF8C512A4AE33") {
-            throw "Hash do instalador oficial v1.0.66 divergente."
+          Invoke-WebRequest -Uri "https://github.com/frscomercial6-eng/oficina-pesca-updates/releases/download/v1.0.67/Oficina_Pesca_Instalador.exe" -OutFile $oldInstaller
+          if ((Get-FileHash -LiteralPath $oldInstaller -Algorithm SHA256).Hash -ne "6c575066329b4787a4403e95499b42aad1f1c26ac219806300d059e95defa245") {
+            throw "Hash do instalador oficial v1.0.67 divergente."
           }
           $installDir = Join-Path $env:RUNNER_TEMP "ofp-upgrade-test"
           $arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`""
           $process = Start-Process -FilePath $oldInstaller -ArgumentList $arguments -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Instalação anterior falhou: $($process.ExitCode)." }
+          if ($process.ExitCode -ne 0) { throw "InstalaÃ§Ã£o anterior falhou: $($process.ExitCode)." }
           $dataDir = Join-Path $env:LOCALAPPDATA "OficinaPesca"
           $preservar = @(
             (Join-Path $installDir "oficina.db"),
@@ -175,35 +175,35 @@ jobs:
           foreach ($path in @((Join-Path $installDir "oficina.db"), (Join-Path $dataDir "oficina.db"))) {
             Remove-Item -LiteralPath $path
             python -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('create table clientes(nome text)'); c.execute('insert into clientes values (?)',('cliente sintetico',)); c.commit(); c.close()" $path
-            if ($LASTEXITCODE -ne 0) { throw "Falha criando banco sintético." }
+            if ($LASTEXITCODE -ne 0) { throw "Falha criando banco sintÃ©tico." }
           }
           $antes = @{}
           foreach ($path in $preservar) { $antes[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
           $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Atualização isolada falhou: $($process.ExitCode)." }
-          if (-not (Get-Item (Join-Path $installDir "Oficina_Pesca.exe")).VersionInfo.FileVersion.StartsWith("1.0.67")) {
-            throw "Atualização não instalou o executável v1.0.67."
+          if ($process.ExitCode -ne 0) { throw "AtualizaÃ§Ã£o isolada falhou: $($process.ExitCode)." }
+          if (-not (Get-Item (Join-Path $installDir "Oficina_Pesca.exe")).VersionInfo.FileVersion.StartsWith("1.0.68")) {
+            throw "AtualizaÃ§Ã£o não instalou o executável v1.0.68."
           }
           foreach ($path in $preservar) {
             if (-not (Test-Path -LiteralPath $path) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $antes[$path]) {
-              throw "Atualização alterou dado sintético: $path"
+              throw "AtualizaÃ§Ã£o alterou dado sintÃ©tico: $path"
             }
           }
           foreach ($path in @((Join-Path $installDir "oficina.db"), (Join-Path $dataDir "oficina.db"))) {
             python -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('pragma integrity_check').fetchone()[0]=='ok'; assert c.execute('select nome from clientes').fetchone()[0]=='cliente sintetico'; c.close()" $path
-            if ($LASTEXITCODE -ne 0) { throw "Banco sintético danificado após atualização." }
+            if ($LASTEXITCODE -ne 0) { throw "Banco sintÃ©tico danificado apÃ³s atualizaÃ§Ã£o." }
           }
 
           $installDir = Join-Path $env:RUNNER_TEMP "ofp-clean-test"
           $arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /COMPONENTS=core,acbrmonitor /DIR=`"$installDir`""
           $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
           if ($process.ExitCode -ne 0) {
-            throw "Instalação de teste isolada falhou com código $($process.ExitCode)."
+            throw "InstalaÃ§Ã£o de teste isolada falhou com cÃ³digo $($process.ExitCode)."
           }
 
           foreach ($relativePath in @("Oficina_Pesca.exe", "Atualizador.exe", "unins000.exe")) {
             if (-not (Test-Path (Join-Path $installDir $relativePath) -PathType Leaf)) {
-              throw "Arquivo obrigatório ausente na instalação isolada: $relativePath"
+              throw "Arquivo obrigatÃ³rio ausente na instalaÃ§Ã£o isolada: $relativePath"
             }
           }
           $env:OFP_CI_INSTALL_DIR = $installDir
@@ -218,13 +218,13 @@ jobs:
           verificar_zip("PACOTE_ENVIO/Oficina_Pesca_Portatil.zip", stage)
           verificar_diretorio(root)
           '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw "Verificação de segredos falhou; publicação bloqueada." }
+          if ($LASTEXITCODE -ne 0) { throw "VerificaÃ§Ã£o de segredos falhou; publicaÃ§Ã£o bloqueada." }
           if ((Get-FileHash "PACOTE_ENVIO/Atualizador.exe" -Algorithm SHA256).Hash -ne
               (Get-FileHash "INSTALADOR_FINAL/Oficina_Pesca/Atualizador.exe" -Algorithm SHA256).Hash) {
-            throw "Atualizador distribuído difere do executável inspecionado."
+            throw "Atualizador distribuÃ­do difere do executÃ¡vel inspecionado."
           }
-          if (-not (Get-Item (Join-Path $installDir "Oficina_Pesca.exe")).VersionInfo.FileVersion.StartsWith("1.0.67")) {
-            throw "Versão do executável instalado não corresponde à v1.0.67."
+          if (-not (Get-Item (Join-Path $installDir "Oficina_Pesca.exe")).VersionInfo.FileVersion.StartsWith("1.0.68")) {
+            throw "VersÃ£o do executÃ¡vel instalado não corresponde à v1.0.68."
           }
           @'
           import json, os, subprocess, tempfile
@@ -245,11 +245,11 @@ jobs:
               )
               dados = json.loads(resultado.read_text(encoding="utf-8"))
               if dados.get("pages") != 1 or dados.get("status") != "text_only":
-                  raise RuntimeError("Análise de PDF no executável falhou: " + str(dados))
+                  raise RuntimeError("AnÃ¡lise de PDF no executÃ¡vel falhou: " + str(dados))
           '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw "Teste de PDF no executável instalado falhou; publicação bloqueada." }
+          if ($LASTEXITCODE -ne 0) { throw "Teste de PDF no executÃ¡vel instalado falhou; publicaÃ§Ã£o bloqueada." }
           if (Get-ChildItem -Path $installDir -Filter "*.db" -File -Recurse -ErrorAction SilentlyContinue) {
-            throw "A instalação isolada incluiu inesperadamente um banco de dados."
+            throw "A instalaÃ§Ã£o isolada incluiu inesperadamente um banco de dados."
           }
           $manifest = Join-Path $PWD "PACOTE_ENVIO/SHA256SUMS.txt"
           $artifacts = @(
@@ -263,7 +263,7 @@ jobs:
           }
           $hashLines | Set-Content -LiteralPath $manifest -Encoding ascii
           $hashLines | ForEach-Object { Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $_ }
-          Write-Host "Instalação isolada validada; hashes SHA-256 registrados sem incluir dados de cliente."
+          Write-Host "InstalaÃ§Ã£o isolada validada; hashes SHA-256 registrados sem incluir dados de cliente."
 
       - name: Upload log de build (sempre)
         if: always() && steps.precheck.outputs.run_build == 'true'
@@ -285,7 +285,7 @@ jobs:
             PACOTE_ENVIO/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Ler versão do projeto
+      - name: Ler versÃ£o do projeto
         if: steps.precheck.outputs.run_build == 'true'
         id: version
         shell: pwsh
@@ -295,9 +295,9 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($v)) { throw "version.txt vazio" }
           $tag = "v$v"
           $remoteTag = git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}"
-          if ($LASTEXITCODE -ne 0) { throw "Não foi possível verificar a tag remota $tag; publicação bloqueada." }
+          if ($LASTEXITCODE -ne 0) { throw "NÃ£o foi possÃ­vel verificar a tag remota $tag; publicaÃ§Ã£o bloqueada." }
           if (-not [string]::IsNullOrWhiteSpace(($remoteTag | Out-String).Trim())) {
-            throw "A tag remota $tag já existe; publicação bloqueada para evitar sobrescrita."
+            throw "A tag remota $tag jÃ¡ existe; publicaÃ§Ã£o bloqueada para evitar sobrescrita."
           }
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
@@ -325,12 +325,12 @@ jobs:
 
             Artefatos publicados:
             - Instalador: Oficina_Pesca_Instalador.exe
-            - Portátil: Oficina_Pesca_Portatil.zip
+            - PortÃ¡til: Oficina_Pesca_Portatil.zip
             - Bootstrapper: Atualizador.exe
             - Hashes SHA-256: SHA256SUMS.txt
 
-            O APK Android é gerado e validado separadamente com a configuração Firebase oficial.
-            Restauração e sincronização automática permanecem bloqueadas por segurança.
+            O APK Android Ã© gerado e validado separadamente com a configuraÃ§Ã£o Firebase oficial.
+            RestauraÃ§Ã£o e sincronizaÃ§Ã£o automÃ¡tica permanecem bloqueadas por seguranÃ§a.
 
       - name: Verificar arquivos enviados ao rascunho
         if: steps.precheck.outputs.run_build == 'true'
@@ -366,3 +366,4 @@ jobs:
           omitNameDuringUpdate: true
           draft: false
           makeLatest: true
+
