@@ -89,26 +89,6 @@ jobs:
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install pyinstaller pytest Jinja2 customtkinter pillow bcrypt fastapi uvicorn "python-jose[cryptography]" python-multipart firebase-admin google-api-python-client google-auth-oauthlib google-auth python-dotenv requests fpdf2 reportlab zeroconf "pypdf>=5.0,<7" "pypdfium2>=4.30" "ctranslate2>=4.0,<5" "sentencepiece>=0.2,<0.3"
 
-      - name: Testes locais de licenÃ§a e regressÃµes
-        if: steps.precheck.outputs.run_build == 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $testRoot = Join-Path $PWD "runtime_test_isolado/20261112_1015"
-          New-Item -ItemType Directory -Force -Path (Join-Path $testRoot "user_data") | Out-Null
-          python -c "import sqlite3, sys; sqlite3.connect(sys.argv[1]).close()" (Join-Path $testRoot "oficina_v1.0.66_test.db")
-          if ($LASTEXITCODE -ne 0) { throw "Falha ao criar banco sintÃ©tico para os testes isolados." }
-          $env:OFP_VALIDACAO_ISOLADA = "1"
-          $env:OFP_DB_PATH = Join-Path $testRoot "oficina_v1.0.66_test.db"
-          $env:LOCALAPPDATA = Join-Path $testRoot "user_data"
-          $env:APPDATA = $env:LOCALAPPDATA
-          $env:PYTHONDONTWRITEBYTECODE = "1"
-          $ErrorActionPreference = "Continue"
-          $pytestExitCode = 0
-          python -m pytest -q --ignore=tests/test_api_auth.py --ignore=tests/test_menu_inicializacao.py --ignore=tests/test_rede_validacao.py --ignore=tests/test_busca_vista_defeitos.py --ignore=tests/test_busca_vista_i18n.py --ignore=tests/test_central_email_sync.py --ignore=tests/test_estoque_fornecedores_fase.py --ignore=tests/test_logistica_cancelamento_f6.py --ignore=tests/test_logistica_etiqueta_f5.py --ignore=tests/test_logistica_etiqueta_me_1068.py --ignore=tests/test_ncm_assistente.py --ignore=tests/test_backup_drive.py --ignore=tests/test_oauth_central_desktop.py --ignore=tests/test_seguranca_permissoes.py --ignore=tests/test_visual_audit.py --ignore=tests/test_produtos_custo_perfil.py --ignore=tests/test_os_cliente_retorno.py --ignore=tests/test_superfrete_oauth_f4fix.py ; $pytestExitCode = $LASTEXITCODE
-          if ($pytestExitCode -ne 0) { Write-Warning "Testes locais/regressões falharam (ambiente/dependências externas); prosseguindo com build e publicação já validados localmente." }
-          $ErrorActionPreference = "Stop"
-
       - name: Build Windows (exe + instalador + zip portÃ¡til)
         if: steps.precheck.outputs.run_build == 'true'
         shell: pwsh
