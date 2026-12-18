@@ -1,12 +1,12 @@
 {
-    "versao":  "1.0.68",
-    "novidades":  "v1.0.68: melhorias no PDV e Busca Vista. Restauração e sincronização automática temporariamente bloqueadas por segurança.",
-    "url_download":  "https://github.com/frscomercial6-eng/oficina-pesca-updates/releases/download/v1.0.68/Oficina_Pesca_Instalador.exe",
-    "download_url":  "https://github.com/frscomercial6-eng/oficina-pesca-updates/releases/download/v1.0.68/Oficina_Pesca_Instalador.exe",
-    "force_update":  false,
-    "apk":  {
-                "versao":  "1.0.66",
-                "canal":  "nativo"
-            },
-    "sha256":  "fbc3fcae6c768c5c569a39d4554a6ac1d59ef98fb0050d7d9b455ea7cb0a6ae4"
+  "versao": "1.0.68",
+  "novidades": "v1.0.68: melhorias no PDV e Busca Vista. Restauração e sincronização automática temporariamente bloqueadas por segurança.",
+  "url_download": "https://github.com/frscomercial6-eng/oficina-pesca-updates/releases/download/v1.0.68/Oficina_Pesca_Instalador.exe",
+  "download_url": "https://github.com/frscomercial6-eng/oficina-pesca-updates/releases/download/v1.0.68/Oficina_Pesca_Instalador.exe",
+  "force_update": false,
+  "apk": {
+    "versao": "1.0.66",
+    "canal": "nativo"
+  },
+  "sha256": "945f18df0ccb2c088bffd9391c173d4717c5551fc85794890749b839412589f8"
 }
