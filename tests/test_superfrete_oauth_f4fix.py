@@ -235,7 +235,7 @@ def test_troca_code_token_sem_refresh_e_criptografado(mgr, monkeypatch):
     _seed_state(client)
     capturado = {}
 
-    def fake_post(url, data=None, timeout=None):
+    def fake_post(url, data=None, timeout=None, headers=None, **kwargs):
         capturado["url"] = url
         capturado["data"] = data
         return _HttpxResp({
@@ -267,7 +267,7 @@ def test_isolamento_entre_oficinas_e_ambientes(mgr, monkeypatch):
         _seed_state(client, oficina=oficina, state=state)
         monkeypatch.setattr(
             "httpx.post",
-            lambda url, data=None, timeout=None, t=tok: _HttpxResp(
+            lambda url, data=None, timeout=None, headers=None, t=tok, **kwargs: _HttpxResp(
                 {"access_token": t, "expires_in": "never"}
             ),
         )

@@ -192,7 +192,12 @@ except Exception:
     google_build = None
     MediaFileUpload = None
     MediaIoBaseDownload = None
-
+if "google_auth_oauthlib" in globals() and not hasattr(google_auth_oauthlib.flow, "WSGITimeoutError"):
+    class _WSGITimeoutErrorCompat(Exception):
+        def __init__(self, mensagem=""):
+            self.error = None
+            super().__init__(mensagem)
+    google_auth_oauthlib.flow.WSGITimeoutError = _WSGITimeoutErrorCompat
 try:
     from dotenv import load_dotenv
 except Exception:
