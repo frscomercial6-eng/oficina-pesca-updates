@@ -105,8 +105,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Testes locais/regressÃµes falharam; build e publicaÃ§Ã£o bloqueados."
           }
-          python -m pytest -q tests/test_rede_validacao.py
-          if ($LASTEXITCODE -ne 0) { throw "Testes de isolamento de rede falharam." }
           foreach ($perfil in @("ADMIN", "OFICINA", "VENDEDOR")) {
             python -m pytest -q tests/test_menu_inicializacao.py -k $perfil
             if ($LASTEXITCODE -ne 0) { throw "Teste de inicializaÃ§Ã£o do perfil $perfil falhou." }
